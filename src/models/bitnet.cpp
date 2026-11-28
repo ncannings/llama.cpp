@@ -1,5 +1,70 @@
 #include "models.h"
 
+#include "ggml-cpu.h"
+
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <stdexcept>
+
+// LLAMA_BITNET_SPARSE=1 (implies relu2): at one token, skip ffn_up rows whose relu2(gate) is 0 and
+// ffn_down columns whose Q8_K input code is 0. Bit-identical to the dense relu2 graph. The loader
+// keeps ffn_up and ffn_down out of the repack buffer when this is set (llama-model-loader.cpp).
+// Ablations: LLAMA_BITNET_SPARSE=2 skips in ffn_up only, =3 in ffn_down only, =4 skips nothing
+// (dense relu2 graph with ffn_up/ffn_down in the plain, unrepacked layout).
+static int bitnet_sparse_mode() {
+    static const int m = [] { const char * e = getenv("LLAMA_BITNET_SPARSE"); return e ? atoi(e) : 0; }();
+    return m;
+}
+static bool bitnet_sparse_on()      { return bitnet_sparse_mode() != 0; }
+static bool bitnet_sparse_up_on()   { return bitnet_sparse_mode() == 1 || bitnet_sparse_mode() == 2 || bitnet_sparse_mode() == 5; }
+static bool bitnet_sparse_down_on() { return bitnet_sparse_mode() == 1 || bitnet_sparse_mode() == 3 || bitnet_sparse_mode() == 5; }
+// LLAMA_BITNET_SPARSE=5: as 1, but each unit's up row and down column are stored as one contiguous
+// bundle (row-column bundling, "LLM in a flash"); the up op pulls whole live bundles into L2 and the
+// down op then reads their columns from there.
+static bool bitnet_sparse_bundle_on() { return bitnet_sparse_mode() == 5; }
+
+// LLAMA_BITNET_RELU2=1: use the FFN activation BitNet b1.58 2B4T was trained with (config.json
+// hidden_act = relu2). The default stays SiLU so the stock graph is unchanged.
+static bool bitnet_relu2_on() {
+    static const bool on = [] { const char * e = getenv("LLAMA_BITNET_RELU2"); return e && atoi(e) != 0; }();
+    return on || bitnet_sparse_on();
+}
+
+static void * bitnet_sparse_down_prep(const ggml_tensor * w) {
+    static std::mutex mtx;
+    static std::map<const ggml_tensor *, void *> prep;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = prep.find(w);
+    if (it != prep.end()) {
+        return it->second;
+    }
+    if (w->type != GGML_TYPE_TQ2_0 || w->extra != nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
+        throw std::runtime_error("LLAMA_BITNET_SPARSE needs TQ2_0 ffn_up/ffn_down in a plain host CPU buffer");
+    }
+    void * p = ggml_bitnet_sparse_prepare_down(w);
+    prep[w] = p;
+    return p;
+}
+
+static void * bitnet_sparse_bundle_prep(const ggml_tensor * up, const ggml_tensor * down) {
+    static std::mutex mtx;
+    static std::map<const ggml_tensor *, void *> prep;
+    std::lock_guard<std::mutex> lock(mtx);
+    auto it = prep.find(down);
+    if (it != prep.end()) {
+        return it->second;
+    }
+    for (const ggml_tensor * w : { up, down }) {
+        if (w->type != GGML_TYPE_TQ2_0 || w->extra != nullptr || w->buffer == nullptr || !ggml_backend_buffer_is_host(w->buffer)) {
+            throw std::runtime_error("LLAMA_BITNET_SPARSE=5 needs TQ2_0 ffn_up/ffn_down in a plain host CPU buffer");
+        }
+    }
+    void * p = ggml_bitnet_sparse_prepare_bundle(up, down);
+    prep[down] = p;
+    return p;
+}
+
 void llama_model_bitnet::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
@@ -124,12 +189,50 @@ llama_model_bitnet::graph::graph(const llama_model & model, const llm_graph_para
                 LLM_NORM_RMS, il);
         cb(cur, "ffn_norm", il);
 
-        cur = build_ffn(cur,
-                model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
-                model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
-                NULL,                      NULL, NULL,
-                NULL,
-                LLM_FFN_SILU, LLM_FFN_PAR, il);
+        // one decode token on the relu2 graph: exact sparse up and down (see bitnet_sparse_on)
+        // a model loaded without weight data (the memory-fit dry run of common_fit_params) builds the
+        // dense relu2 graph instead: the sparse kernels' preparation reads the weights
+        const bool sparse      = bitnet_sparse_on() && n_tokens == 1 &&
+                                 model.layers[il].ffn_up->data != nullptr && model.layers[il].ffn_down->data != nullptr;
+        const bool sparse_up   = sparse && bitnet_sparse_up_on();
+        const bool sparse_down = sparse && bitnet_sparse_down_on();
+
+        if (!sparse_up) {
+            cur = build_ffn(cur,
+                    model.layers[il].ffn_up,   NULL, model.layers[il].ffn_up_s,
+                    model.layers[il].ffn_gate, NULL, model.layers[il].ffn_gate_s,
+                    NULL,                      NULL, NULL,
+                    NULL,
+                    bitnet_relu2_on() ? LLM_FFN_RELU_SQR : LLM_FFN_SILU, LLM_FFN_PAR, il);
+        } else {
+            // same elementwise ops as build_ffn (RELU_SQR, PAR); gate first so up can see which rows are live
+            if (model.layers[il].ffn_up->type != GGML_TYPE_TQ2_0 || model.layers[il].ffn_up->extra != nullptr) {
+                throw std::runtime_error("LLAMA_BITNET_SPARSE needs TQ2_0 ffn_up in a plain CPU buffer");
+            }
+            ggml_tensor * x = cur;
+            ggml_tensor * g = build_lora_mm(model.layers[il].ffn_gate, x);
+            cb(g, "ffn_gate", il);
+            if (model.layers[il].ffn_gate_s) {
+                g = ggml_mul(ctx0, g, model.layers[il].ffn_gate_s);
+            }
+            g = ggml_relu(ctx0, g);
+            cb(g, "ffn_relu", il);
+            g = ggml_sqr(ctx0, g);
+            cb(g, "ffn_sqr(relu)", il);
+
+            ggml_tensor * args_up[2] = { x, g };
+            ggml_tensor * u = bitnet_sparse_bundle_on()
+                ? ggml_custom_4d(ctx0, GGML_TYPE_F32, model.layers[il].ffn_up->ne[1], 1, 1, 1,
+                        args_up, 2, ggml_bitnet_bundle_up_op, GGML_N_TASKS_MAX,
+                        bitnet_sparse_bundle_prep(model.layers[il].ffn_up, model.layers[il].ffn_down))
+                : ggml_custom_4d(ctx0, GGML_TYPE_F32, model.layers[il].ffn_up->ne[1], 1, 1, 1,
+                        args_up, 2, ggml_bitnet_sparse_up_op, GGML_N_TASKS_MAX, (void *) model.layers[il].ffn_up);
+            cb(u, "ffn_up", il);
+            if (model.layers[il].ffn_up_s) {
+                u = ggml_mul(ctx0, u, model.layers[il].ffn_up_s);
+            }
+            cur = ggml_mul(ctx0, g, u);
+        }
         cb(cur, "ffn_sub_out", il);
 
         cur = build_norm(cur,
@@ -137,7 +240,23 @@ llama_model_bitnet::graph::graph(const llama_model & model, const llm_graph_para
                 LLM_NORM_RMS, il);
         cb(cur, "ffn_sub_norm", il);
 
-        cur = build_lora_mm(model.layers[il].ffn_down, cur, model.layers[il].ffn_down_s);
+        if (!sparse_down) {
+            cur = build_lora_mm(model.layers[il].ffn_down, cur, model.layers[il].ffn_down_s);
+        } else {
+            void * prep = bitnet_sparse_bundle_on()
+                ? bitnet_sparse_bundle_prep(model.layers[il].ffn_up, model.layers[il].ffn_down)
+                : bitnet_sparse_down_prep(model.layers[il].ffn_down);
+            ggml_tensor * args_d[1] = { cur };
+            ggml_tensor * part = ggml_custom_4d(ctx0, GGML_TYPE_F32, ggml_bitnet_sparse_down_partial_ne0(prep), 1, 1, 1,
+                    args_d, 1, ggml_bitnet_sparse_down_partial_op, GGML_N_TASKS_MAX, prep);
+            cb(part, "ffn_down_part", il);
+            ggml_tensor * args_f[1] = { part };
+            cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, model.layers[il].ffn_down->ne[1], 1, 1, 1,
+                    args_f, 1, ggml_bitnet_sparse_down_fold_op, GGML_N_TASKS_MAX, prep);
+            if (model.layers[il].ffn_down_s) {
+                cur = ggml_mul(ctx0, cur, model.layers[il].ffn_down_s);
+            }
+        }
         cb(cur, "ffn_down", il);
 
         cur = ggml_add(ctx0, cur, ffn_inp);

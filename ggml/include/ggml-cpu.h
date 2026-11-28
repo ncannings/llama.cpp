@@ -177,6 +177,22 @@ extern "C" {
     GGML_BACKEND_API void ggml_cpu_fp32_to_bf16(const float *, ggml_bf16_t *, int64_t);
     GGML_BACKEND_API void ggml_cpu_bf16_to_fp32(const ggml_bf16_t *, float *, int64_t);
 
+    // BitNet b1.58 relu2 FFN: exact activation-sparse decode kernels (TQ2_0 weights, one token).
+    // up:   dst[r] = up_row_r . q8K(x) for rows whose relu2(gate) output is nonzero, 0 otherwise.
+    // down: column-major copy of the weights; only columns with a nonzero Q8_K input code are read.
+    // Results are bit-identical to the dense TQ2_0 paths (same integer sums, same per-block float fold).
+    GGML_BACKEND_API void * ggml_bitnet_sparse_prepare_down(const struct ggml_tensor * w);
+    GGML_BACKEND_API int64_t ggml_bitnet_sparse_down_partial_ne0(const void * prep);
+    // mode 5: up row and down column of each FFN unit stored together (one ~1.3 KB bundle per unit)
+    GGML_BACKEND_API void * ggml_bitnet_sparse_prepare_bundle(const struct ggml_tensor * up, const struct ggml_tensor * down);
+    GGML_BACKEND_API void ggml_bitnet_bundle_up_op(struct ggml_tensor * dst, int ith, int nth, void * userdata);
+    GGML_BACKEND_API void ggml_bitnet_sparse_up_op          (struct ggml_tensor * dst, int ith, int nth, void * userdata);
+    GGML_BACKEND_API void ggml_bitnet_sparse_down_partial_op(struct ggml_tensor * dst, int ith, int nth, void * userdata);
+    GGML_BACKEND_API void ggml_bitnet_sparse_down_fold_op   (struct ggml_tensor * dst, int ith, int nth, void * userdata);
+    GGML_BACKEND_API void ggml_bitnet_sparse_stats(uint64_t * up_rows_total, uint64_t * up_rows_live,
+                                                   uint64_t * down_cols_total, uint64_t * down_cols_live,
+                                                   uint64_t * calls);
+
 #ifdef __cplusplus
 }
 #endif

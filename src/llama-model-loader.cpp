@@ -1224,8 +1224,19 @@ struct ggml_tensor * llama_model_loader::create_tensor(
 
         ggml_backend_buffer_type_t buft = nullptr;
 
+        // LLAMA_BITNET_SPARSE: the exact sparse FFN kernels read ffn_up row-major and build a
+        // column-major copy of ffn_down, so both stay in the plain CPU buffer (never repacked)
+        {
+            static const bool bitnet_sparse = [] { const char * e = getenv("LLAMA_BITNET_SPARSE"); return e && atoi(e) != 0; }();
+            static const std::regex bitnet_sparse_pattern("^blk\\.\\d+\\.ffn_(up|down)\\.weight$");
+            if (bitnet_sparse && std::regex_search(tn.str(), bitnet_sparse_pattern)) {
+                buft = ggml_backend_cpu_buffer_type();
+                LLAMA_LOG_DEBUG("tensor %s kept in the plain CPU buffer (LLAMA_BITNET_SPARSE)\n", tn.str().c_str());
+            }
+        }
+
         // check overrides
-        if (tensor_buft_overrides) {
+        if (!buft && tensor_buft_overrides) {
             std::string tensor_name = tn.str();
             for (const auto * overrides = tensor_buft_overrides; overrides->pattern != nullptr; ++overrides) {
                 std::regex pattern(overrides->pattern);
