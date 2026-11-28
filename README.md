@@ -1,3 +1,5 @@
+> **Fork note:** this is a fork with opt-in CPU inference changes for Arm, each behind a switch that is off by default; see [FORK.md](FORK.md).
+
 # llama.cpp
 
 ![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
