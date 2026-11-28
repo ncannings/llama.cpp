@@ -15,6 +15,13 @@
 #include "ops.h"
 #include "ggml.h"
 #include "common.h"
+#include "moe-tail.h"
+#include "tq2-kernel.h"
+#include "mmid-gemm.h"
+#include "bank-switches.h"
+#include "outside-trace.h"
+#include "outside-switches.h"
+#include "fork-switches.h"
 
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
@@ -50,6 +57,15 @@
 #ifdef GGML_USE_LLAMAFILE
 #include "llamafile/sgemm.h"
 #endif
+
+#include "arch/arm/k152q8.h"   // job 152: GGML_CPU_MM_Q8TILE (Q8_0 tile kernel in stock's nrc == 2 vec_dot order)
+#include "arch/arm/k197q8.h"   // job 197: GGML_CPU_Q8_MULTI (Q8_0 one weight row against 2 or 4 tokens, one-row order)
+// job 197: switch read once in ggml_cpu_init; outputs per group size, counted per worker and added once per chunk call
+static int k197_flag = -1;
+static atomic_llong k197_n_out[3];   // tokens per weight row: [0] 4, [1] 2, [2] 1
+static void k197_init(void) { const char * e = getenv("GGML_CPU_Q8_MULTI"); k197_flag = (e && (!strcmp(e, "on") || !strcmp(e, "1"))) ? 1 : 0; }
+void ggml_k197_get(long long * n) { for (int i = 0; i < 3; ++i) n[i] = atomic_load(&k197_n_out[i]); }
+#include "k154prefetch.h"      // job 154: GGML_CPU_XL_PREFETCH (cross-layer weight prefetch at decode)
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
 #    include "spacemit/ime.h"
@@ -478,6 +494,7 @@ typedef pthread_mutex_t    ggml_mutex_t;
 #endif
 
 // Threadpool def
+#define GGML_BAR_TREE_NODES 80   // job 141: 64 + 8 + 1 used, for up to 512 threads
 struct ggml_threadpool {
     ggml_mutex_t mutex;       // mutex for cond.var
     ggml_cond_t  cond;        // cond.var for waiting for new work
@@ -491,6 +508,16 @@ struct ggml_threadpool {
     atomic_int GGML_CACHE_ALIGN n_barrier_passed;
     atomic_int GGML_CACHE_ALIGN current_chunk; // currently processing chunk during Mat_Mul, shared between all the threads.
 
+    // mm-invoke: one work-stealing counter per work-buffer region, each alone on a cache
+    // line. Slot 0 IS current_chunk above; the extra slots exist only when the cplan cuts
+    // the work buffer into regions, so that two matmuls in different regions do not share
+    // the counter that would otherwise make them dependent.
+    struct { atomic_int GGML_CACHE_ALIGN v; } chunk_slot[GGML_WBUF_SLOTS_MAX];
+
+    // persistent-sched: per-thread progress counter, one per cache line. prog[t] is the
+    // number of scheduler slots thread t has completed in the current graph.
+    struct { atomic_int GGML_CACHE_ALIGN v; } psched_prog[GGML_MAX_N_THREADS];
+
     // these are atomic as an annotation for thread-sanitizer
     atomic_bool stop;         // Used for stopping the threadpool altogether
     atomic_bool pause;        // Used for pausing the threadpool or individual threads
@@ -502,6 +529,15 @@ struct ggml_threadpool {
     uint32_t     poll;        // Polling level (0 - no polling)
 
     enum ggml_status ec;
+
+    // job 141 (GGML_CPU_BARRIER_TREE): a combining-tree barrier. Arrival counters, each alone on a
+    // cache line: [0, 64) the groups of 8 threads, [64, 72) the groups of 8 groups, [72] the root.
+    // The thread completing the root bumps bar_epoch, which the others watch.
+    struct { atomic_int GGML_CACHE_ALIGN v; } bar_tree_cnt[GGML_BAR_TREE_NODES];
+    atomic_int GGML_CACHE_ALIGN bar_epoch;
+    // job 139c (kern-fmt): sense-reversing barrier for a SMALL_RUN team (the first K threads); see ggml_small_team_barrier
+    atomic_int GGML_CACHE_ALIGN small_team_cnt;
+    atomic_int GGML_CACHE_ALIGN small_team_gen;
 };
 
 // Per-thread state
@@ -573,9 +609,106 @@ struct ggml_state {
 
 static struct ggml_state g_state = {0};
 
+#ifdef GGML_OUTSIDE_TRACE
+#define OT_MAXN 65536   // session 3: DSV4 graphs at 64 streams; 48 B x 65536 x 256 = 805 MB BSS, touched only as used
+#define OT_MAXT 256     // session 3: was 16, which aborted every Graviton4 run at 32 and 96 threads
+typedef struct { uint64_t wait, ibar, comp, t1, t2, pre; } ot_rec_t;
+static _Thread_local uint64_t ot_bar;            // ticks this thread has spent inside ggml_barrier
+static _Thread_local uint64_t ot_first_bar;      // when this thread first entered a barrier inside the current node (0 = not yet)
+static ot_rec_t ot_rec[OT_MAXT][OT_MAXN];
+static uint64_t ot_enter[OT_MAXT];
+static uint64_t ot_g_begin, ot_g_prev_end, ot_g_seq;
+static FILE *   ot_file;
+static int      ot_file_init;
+#endif
+
+// ---------------------------------------------------------------------------------------------------
+// Job 141 (GGML_CPU_BARRIER_TREE, default off; "on" = spin, "wfe" = bounded spin then WFE on aarch64).
+// Hypothesis: at 48 to 96 threads the pool barrier and psched's full waits cost 2 to 3 us each because
+// every thread hits one counter (the non-OpenMP barrier), libgomp's single barrier word (the OpenMP
+// build), or every other thread's progress line (psched: nth x nth line transfers per wait). A
+// combining tree of arity 8 bounds contention per line to 8 arrivals and releases everyone through one
+// epoch word. It changes when threads proceed, never what they compute: output is bit-identical.
+// Ablate: GGML_CPU_BARRIER_TREE=off (the default) restores the stock barrier and psched's scan.
+// Memory ordering: every arrival is an acq_rel fetch_add, the release is a release store of the epoch,
+// waiters load it with acquire, and each side keeps the stock seq_cst fence at entry and exit, so every
+// write before any thread's arrival happens-before every thread's return, as with the stock barriers.
+static _Thread_local int ggml_bar_ith = 0;   // this thread's index in the pool (set per graph)
+static int ggml_bar_tree_mode = -1;          // 0 off, 1 spin, 2 bounded spin then WFE
+static int ggml_cpu_barrier_tree(void) {
+    if (ggml_bar_tree_mode < 0) {
+        const char * e = getenv("GGML_CPU_BARRIER_TREE");
+        ggml_bar_tree_mode = (e && strcmp(e, "on") == 0) ? 1 : (e && strcmp(e, "wfe") == 0) ? 2 : 0;
+    }
+    return ggml_bar_tree_mode;
+}
+static void ggml_bar_tree(struct ggml_threadpool * tp, int ith, int n) {
+#ifdef GGML_BANK141_TREE_FAULT
+    // deliberately broken build: the barrier does not wait at all (no counter is touched, so it cannot
+    // hang); every call site the switch controls then races, which the tests must catch
+    atomic_thread_fence(memory_order_seq_cst); (void) ith; (void) n; return;
+#endif
+    const int e = atomic_load_explicit(&tp->bar_epoch, memory_order_relaxed);
+    atomic_thread_fence(memory_order_seq_cst);
+    // level 0: groups of 8 threads (counters 0..63); level 1: groups of 8 level-0 groups (64..71);
+    // level 2: the root (72). A node's expected arrivals are its children: min(8, size below - 8 idx).
+    static const int base[3] = { 0, 64, 72 };
+    int idx = ith / 8;                 // this thread's node at the current level
+    int below = n;                     // number of children units at the level below (threads at level 0)
+    int size = (n + 7) / 8;            // number of nodes at the current level
+    int done = 0;
+    for (int lvl = 0; lvl < 3; lvl++) {
+        const int rem = below - 8 * idx;
+        const int expect = rem < 8 ? rem : 8;
+        atomic_int * c = &tp->bar_tree_cnt[base[lvl] + idx].v;
+        if (atomic_fetch_add_explicit(c, 1, memory_order_acq_rel) != expect - 1) { break; }
+        atomic_store_explicit(c, 0, memory_order_relaxed);   // last here: reset before anyone can be released
+        if (size == 1) { done = 1; break; }                  // this level has one node: it was the root
+        below = size; size = (size + 7) / 8; idx = idx / 8;
+    }
+    if (done) {
+        atomic_store_explicit(&tp->bar_epoch, e + 1, memory_order_release);
+        atomic_thread_fence(memory_order_seq_cst);
+        return;
+    }
+    const int wfe = ggml_bar_tree_mode == 2;
+    int spins = 0;
+    while (atomic_load_explicit(&tp->bar_epoch, memory_order_acquire) == e) {
+        // bounded spin: after about 1 ms of polling, give the core away (an oversubscribed pool must
+        // not spin through whole time slices); the hot path never gets here
+        if (++spins > (1 << 20)) { sched_yield(); continue; }
+#if defined(__aarch64__)
+        if (wfe && spins > 256) {
+            int v;
+            __asm__ volatile("ldaxr %w0, [%1]" : "=&r"(v) : "r"(&tp->bar_epoch) : "memory");
+            if (v == e) { __asm__ volatile("wfe" ::: "memory"); }
+            continue;
+        }
+#endif
+        ggml_thread_cpu_relax();
+    }
+    (void) wfe;
+    atomic_thread_fence(memory_order_seq_cst);
+}
+
+#ifdef GGML_OUTSIDE_TRACE
+static void ggml_barrier_impl(struct ggml_threadpool * tp);
 void ggml_barrier(struct ggml_threadpool * tp) {
+    const uint64_t t0 = ggml_ot_now();
+    if (ot_first_bar == 0) { ot_first_bar = t0; }
+    ggml_barrier_impl(tp);
+    ot_bar += ggml_ot_now() - t0;
+}
+static void ggml_barrier_impl(struct ggml_threadpool * tp) {
+#else
+void ggml_barrier(struct ggml_threadpool * tp) {
+#endif
     int n_threads = atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK;
     if (n_threads == 1) {
+        return;
+    }
+    if (ggml_cpu_barrier_tree()) {   // job 141
+        ggml_bar_tree(tp, ggml_bar_ith, n_threads);
         return;
     }
 
@@ -611,12 +744,19 @@ void ggml_barrier(struct ggml_threadpool * tp) {
 #endif
 }
 
-void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value) {
-    atomic_store_explicit(&tp->current_chunk, value, memory_order_relaxed);
+void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int slot, int value) {
+    if (slot <= 0) {
+        atomic_store_explicit(&tp->current_chunk, value, memory_order_relaxed);
+        return;
+    }
+    atomic_store_explicit(&tp->chunk_slot[slot & (GGML_WBUF_SLOTS_MAX - 1)].v, value, memory_order_relaxed);
 }
 
-int ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value) {
-    return atomic_fetch_add_explicit(&tp->current_chunk, value, memory_order_relaxed);
+int ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int slot, int value) {
+    if (slot <= 0) {
+        return atomic_fetch_add_explicit(&tp->current_chunk, value, memory_order_relaxed);
+    }
+    return atomic_fetch_add_explicit(&tp->chunk_slot[slot & (GGML_WBUF_SLOTS_MAX - 1)].v, value, memory_order_relaxed);
 }
 
 #if defined(__gnu_linux__)
@@ -1205,6 +1345,84 @@ static void ggml_compute_forward_mul_mat_one_chunk(
 
     const size_t src1_col_stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
 
+#if K152_ON
+    // job 152 (GGML_CPU_MM_Q8TILE=on): where stock would run this chunk on the nrc == 2 vec_dot, run it on the tile
+    // kernel instead (k152q8.h): same per-output sequence, same column pairing, same addresses.
+    if (type == GGML_TYPE_Q8_0 && !params->use_ref) {
+        const int f152 = k152_flags();
+        if ((f152 & 1) && num_rows_per_vec_dot == 2) {
+            const int nb152 = (int) (ne00 / QK8_0);
+            for (int64_t ir1 = ir1_start; ir1 < ir1_end; ) {
+                // column pair (ir1, ir1 + 1) and, if it reads the same src0 plane, (ir1 + 2, ir1 + 3)
+                const char * yp[2]; float * dp[2]; const char * x0p[2]; int cp = 0;
+                for (; cp < 2 && ir1 + 2*cp < ir1_end; cp++) {
+                    const int64_t c   = ir1 + 2*cp;
+                    const int64_t i13 = (c / (ne12 * ne1));
+                    const int64_t i12 = (c - i13 * ne12 * ne1) / ne1;
+                    const int64_t i11 = (c - i13 * ne12 * ne1 - i12 * ne1);
+                    const char * s0 = (const char *) src0->data + ((i12 / r2) * nb02 + (i13 / r3) * nb03);
+                    if (cp == 1 && s0 != x0p[0]) { break; }
+                    x0p[cp] = s0;
+                    yp[cp] = (const char *) wdata + (src1_cont || src1->type != vec_dot_type
+                        ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                        : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                    dp[cp] = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+                }
+                for (int64_t ir0 = ir0_start; ir0 < ir0_end; ) {
+                    const int rp = (int) MIN(4, (ir0_end - ir0) / 2);
+                    float * dpi[2] = { dp[0] + ir0, cp > 1 ? dp[1] + ir0 : NULL };
+                    k152_tile_rc(rp, cp, nb152, x0p[0] + ir0 * nb01, nb01, yp, src1_col_stride, dpi, nb1 / nb0);
+                    ir0 += 2*rp;
+                }
+                ir1 += 2*cp;
+            }
+            if (f152 & 2) {
+                atomic_fetch_add_explicit(&k152_n_fast_chunks, 1, memory_order_relaxed);
+                atomic_fetch_add_explicit(&k152_n_fast_outputs, (long long) ((ir0_end - ir0_start) * (ir1_end - ir1_start)), memory_order_relaxed);
+            }
+            return;
+        }
+        if ((f152 & 3) == 3) { atomic_fetch_add_explicit(&k152_n_nrc1_chunks, 1, memory_order_relaxed); }
+    }
+#endif
+
+#if K197_ON
+    // job 197: in a marked verify batch, a Q8_0 chunk on the one-row vec_dot takes 4 (or 2) tokens that read the same
+    // src0 plane per weight row, each token's output by the one-row kernel's own operation sequence (k197q8.h)
+    if (type == GGML_TYPE_Q8_0 && num_rows_per_vec_dot == 1 && !params->use_ref && k197_flag == 1 && ggml_cpu_params_spec_verify(params)) {
+        long long n197[3] = { 0, 0, 0 };
+        for (int64_t ir1 = ir1_start; ir1 < ir1_end; ) {
+            const void * yp[4]; float * dp[4]; const char * x0 = NULL; int nt = 0;
+            for (; nt < 4 && ir1 + nt < ir1_end; nt++) {
+                const int64_t c   = ir1 + nt;
+                const int64_t i13 = (c / (ne12 * ne1));
+                const int64_t i12 = (c - i13 * ne12 * ne1) / ne1;
+                const int64_t i11 = (c - i13 * ne12 * ne1 - i12 * ne1);
+                const char * s0 = (const char *) src0->data + ((i12 / r2) * nb02 + (i13 / r3) * nb03);
+                if (nt > 0 && s0 != x0) { break; }
+                x0 = s0;
+                yp[nt] = (const char *) wdata + (src1_cont || src1->type != vec_dot_type
+                    ? (i11 + i12 * ne11 + i13 * ne12 * ne11) * row_size
+                    : (i11 * nb11 + i12 * nb12 + i13 * nb13));
+                dp[nt] = (float *) ((char *) dst->data + (i11 * nb1 + i12 * nb2 + i13 * nb3));
+            }
+            const int take = nt >= 4 ? 4 : (nt >= 2 ? 2 : 1);
+            float o[4];
+            for (int64_t ir0 = ir0_start; ir0 < ir0_end; ++ir0) {
+                const char * xr = x0 + ir0 * nb01;
+                if (take == 4)      { k197_dot_q8_0_4((int) ne00, o, xr, yp); }
+                else if (take == 2) { k197_dot_q8_0_2((int) ne00, o, xr, yp); }
+                else                { vec_dot(ne00, &o[0], 0, xr, 0, yp[0], 0, 1); }
+                for (int t = 0; t < take; ++t) { dp[t][ir0] = o[t]; }
+            }
+            n197[take == 4 ? 0 : (take == 2 ? 1 : 2)] += (long long) take * (ir0_end - ir0_start);
+            ir1 += take;
+        }
+        for (int i = 0; i < 3; ++i) { if (n197[i]) { atomic_fetch_add_explicit(&k197_n_out[i], n197[i], memory_order_relaxed); } }
+        return;
+    }
+#endif
+
     // attempt to reduce false-sharing (does not seem to make a difference)
     // 16 * 2, accounting for mmla kernels
     float tmp[32];
@@ -1240,8 +1458,29 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                 //    vec_dot(ne00, &dst_col[ir0], src0_row + ir0*nb01, src1_col);
                 //}
 
+                // F32 against F32 is the one type whose vec_dot takes no quantised panel and
+                // whose src0 rows are plain float, so the whole block of output columns can
+                // share one pass over the activation instead of re-reading it once per
+                // column. ggml_vec_dot_f32_nc keeps each output element's accumulation order
+                // over ne00 exactly as ggml_vec_dot_f32 has it, so the result is unchanged
+                // bit for bit; use_ref keeps the original loop available as the reference.
+                // job 145 (B): BF16 rows, several at once, each row's operation sequence kept
+                // (see ggml_vec_dot_bf16_nc). Default off: GGML_CPU_BF16_NC=on.
+                if (type == GGML_TYPE_BF16 && num_rows_per_vec_dot == 1 && !params->use_ref && ggml_cpu_bf16_nc()) {
+                    const int nc145 = (int) (MIN(iir0 + blck_0, ir0_end) - iir0);
+                    ggml_vec_dot_bf16_nc(ne00, nc145, tmp,
+                                         (const ggml_bf16_t *) (src0_row + iir0 * nb01), nb01,
+                                         (const ggml_bf16_t *) src1_col);
+                    if (ggml_cpu_j145_stats()) { ggml_cpu_j145_count_bf16(nc145); }
+                } else
+                if (type == GGML_TYPE_F32 && num_rows_per_vec_dot == 1 && !params->use_ref && ggml_cpu_f32_nc()) {
+                    ggml_vec_dot_f32_nc(ne00, (int) (MIN(iir0 + blck_0, ir0_end) - iir0), tmp,
+                                        (const float *) (src0_row + iir0 * nb01), nb01,
+                                        (const float *) src1_col);
+                } else {
                 for (int64_t ir0 = iir0; ir0 < iir0 + blck_0 && ir0 < ir0_end; ir0 += num_rows_per_vec_dot) {
                     vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
+                }
                 }
 
                 for (int cn = 0; cn < num_rows_per_vec_dot; ++cn) {
@@ -1250,6 +1489,29 @@ static void ggml_compute_forward_mul_mat_one_chunk(
             }
         }
     }
+}
+
+// job 195: the speculative-verify mark is params->spec_verify (ggml_cpu_params_spec_verify), from the cplan
+
+// job 192 part 2: GGML_CPU_FA_VERIFY=on also keeps 2-to-8-row non-repacked matmuls on the one-row vec_dot
+// job 194: the flag is read once in ggml_cpu_init (before any worker exists) and only read afterwards; the counter is
+// counted per worker in a local and added once per worker per op (one relaxed atomic add), not incremented per chunk
+static int ggml_j192_mm_flag = -1;
+static atomic_long ggml_j192_mm_forced_total = 0;
+long ggml_j192_mm_forced_get(void) { return atomic_load_explicit(&ggml_j192_mm_forced_total, memory_order_relaxed); }
+// job 198: dense weights streamed by the chunks kept on the one-row vec_dot (each verify row re-reads its weight rows):
+// [0] all types, [1] Q8_0: bytes streamed (rows x weight bytes) and unique bytes (weight bytes once per chunk)
+static atomic_llong ggml_j198_mm_streamed[2], ggml_j198_mm_unique[2];
+void ggml_j198_mm_get(long long * streamed, long long * unique) {
+    for (int i = 0; i < 2; ++i) { streamed[i] = atomic_load(&ggml_j198_mm_streamed[i]); unique[i] = atomic_load(&ggml_j198_mm_unique[i]); }
+}
+static void ggml_j192_mm_init(void) {
+    const char * e = getenv("GGML_CPU_FA_VERIFY");
+    ggml_j192_mm_flag = (e && (!strcmp(e, "on") || !strcmp(e, "1"))) ? 1 : 0;
+}
+static inline int ggml_j192_mm(void) {
+    GGML_ASSERT(ggml_j192_mm_flag >= 0 && "ggml_cpu_init must run before compute");
+    return ggml_j192_mm_flag;
 }
 
 void ggml_compute_forward_mul_mat(
@@ -1359,7 +1621,7 @@ UseGgmlGemm1:;
 
     if (ith == 0) {
         // Every thread starts at ith, so the first unprocessed chunk is nth.  This save a bit of coordination right at the start.
-        atomic_store_explicit(&params->threadpool->current_chunk, nth, memory_order_relaxed);
+        ggml_threadpool_chunk_set(params->threadpool, params->wslot, nth);
     }
 
     ggml_barrier(params->threadpool);
@@ -1418,6 +1680,19 @@ UseGgmlGemm2:;
     // If the chunking is poor for the number of threads on this setup, scrap the whole plan.  Re-chunk it by thread.
     //   Also, chunking by thread was measured to have perform better on NUMA systems.  See https://github.com/ggml-org/llama.cpp/pull/6915
     //   In theory, chunking should be just as useful on NUMA and non NUMA systems, but testing disagreed with that.
+    // Job 139 (GGML_CPU_MM_TAIL1 gen, default off): with ne11 odd, the rule below would collapse
+    // the op to one static chunk per thread, with no stealing (attn_wo_a's 8 one-row planes and the
+    // bf16 router on DSV4). Instead cut about 4 x nth chunks, one src1 row per chunk in dim 1 and
+    // src0 rows split to make up the count, taken from the counter as usual. With ne11 odd the
+    // one-row vec_dot is always chosen below (num_rows_per_vec_dot = 1), so every output is the same
+    // dot product over the whole of ne00 whatever the chunk bounds: only the thread changes.
+    const bool t1_gen = ggml_cpu_mm_tail1_gen() && (ne11 % 2) != 0 && nth > 1 && !ggml_is_numa() &&
+                        nchunk0 * nchunk1 < nth * 4;
+    if (t1_gen) {
+        nchunk1 = nr1;
+        nchunk0 = MIN(nr0, MAX(1, (nth * 4 + nr1 - 1) / nr1));
+        nchunk0 = (nr0 + ((nr0 + nchunk0 - 1) / nchunk0) - 1) / ((nr0 + nchunk0 - 1) / nchunk0);   // no empty chunks
+    } else
     if (nchunk0 * nchunk1 < nth * 4 || ggml_is_numa()) {
         // distribute the thread work across the inner or outer loop based on which one is larger
         nchunk0 = nr0 > nr1 ? nth : 1; // parallelize by src0 rows
@@ -1430,6 +1705,8 @@ UseGgmlGemm2:;
 
     // The first chunk comes from our thread_id, the rest will get auto-assigned.
     int current_chunk = ith;
+    long j192_forced = 0;   // job 194: this worker's count for this op
+    long long j198_streamed = 0, j198_unique = 0;   // job 198: weight bytes of this worker's forced chunks
 
     while (current_chunk < nchunk0 * nchunk1) {
         const int64_t ith0 = current_chunk % nchunk0;
@@ -1449,13 +1726,37 @@ UseGgmlGemm2:;
         if ((nr0 % 2 != 0) || (ne11 % 2 != 0) || ((ir0_end - ir0_start) % 2 != 0) || ((ir1_end - ir1_start) % 2 != 0)) {
             num_rows_per_vec_dot = 1;
         }
+        // job 192: a verify-sized batch computes each output as one-token decode does (the one-row vec_dot)
+        if (num_rows_per_vec_dot != 1 && ne11 >= 2 && ne11 <= GGML_J218_VMAX && !params->use_ref && ggml_j192_mm() && ggml_cpu_params_spec_verify(params)
+#ifdef GGML_BANK192_VERIFY_FAULT
+                && ne11 != 4   // deliberately broken build
+#endif
+                ) {
+            num_rows_per_vec_dot = 1;
+            j192_forced++;
+            j198_streamed += (long long) (ir0_end - ir0_start) * (long long) src0->nb[1] * (ir1_end - ir1_start);
+            {   // distinct src0 matrices the chunk's rows use (batched matmuls: row ir1 -> i12 = ir1 / ne11 -> i02 = i12 / r2)
+                const int64_t r2b = src1->ne[2] / src0->ne[2];
+                const int64_t s0  = (ir1_start / ne11) / r2b, s1 = ((ir1_end - 1) / ne11) / r2b;
+                j198_unique += (long long) (ir0_end - ir0_start) * (long long) src0->nb[1] * (s1 - s0 + 1);
+            }
+        }
+#ifdef GGML_J139_FAULT
+        if (!(t1_gen && ir0_end == nr0 && ir1_end == nr1 && ir0_start < ir0_end))   // deliberately broken build: gen drops the chunk holding the last output
+#endif
         ggml_compute_forward_mul_mat_one_chunk(params, dst, src0->type, num_rows_per_vec_dot, ir0_start, ir0_end, ir1_start, ir1_end);
 
         if (nth >= nchunk0 * nchunk1) {
             break;
         }
 
-        current_chunk = atomic_fetch_add_explicit(&params->threadpool->current_chunk, 1, memory_order_relaxed);
+        current_chunk = ggml_threadpool_chunk_add(params->threadpool, params->wslot, 1);
+    }
+    if (j192_forced) { atomic_fetch_add_explicit(&ggml_j192_mm_forced_total, j192_forced, memory_order_relaxed); }
+    if (j198_streamed) {
+        const int q8 = src0->type == GGML_TYPE_Q8_0;
+        atomic_fetch_add_explicit(&ggml_j198_mm_streamed[0], j198_streamed, memory_order_relaxed); atomic_fetch_add_explicit(&ggml_j198_mm_unique[0], j198_unique, memory_order_relaxed);
+        if (q8) { atomic_fetch_add_explicit(&ggml_j198_mm_streamed[1], j198_streamed, memory_order_relaxed); atomic_fetch_add_explicit(&ggml_j198_mm_unique[1], j198_unique, memory_order_relaxed); }
     }
 }
 
@@ -2808,6 +3109,26 @@ struct ggml_cplan ggml_graph_plan(
           const struct ggml_cgraph * cgraph,
                                int   n_threads,
             struct ggml_threadpool * threadpool) {
+    return ggml_graph_plan_spec(cgraph, n_threads, threadpool, false, 0);
+}
+
+struct ggml_cplan ggml_graph_plan_spec(
+          const struct ggml_cgraph * cgraph,
+                               int   n_threads,
+            struct ggml_threadpool * threadpool,
+                              bool   spec_verify,
+                               int   decode_kv_chunks) {
+    if (spec_verify && decode_kv_chunks <= 0) {
+        GGML_ABORT("speculative verify plan without a decode KV chunk count (%d)", decode_kv_chunks);
+    }
+#ifdef GGML_BANK192_SCOPE_FAULT
+    // deliberately broken build: the plan is ignored; every compute is planned as marked, with its own thread count as the
+    // chunk count (the unscoped behaviour of job 192 v1), so unmarked batches take the verify arithmetic
+    if (!spec_verify) {
+        spec_verify      = true;
+        decode_kv_chunks = n_threads > 0 ? n_threads : (threadpool ? threadpool->n_threads : GGML_DEFAULT_N_THREADS);
+    }
+#endif
 
     if (threadpool == NULL) {
         //GGML_PRINT_DEBUG("Threadpool is not specified. Will create a disposable threadpool : n_threads %d\n", n_threads);
@@ -2827,6 +3148,7 @@ struct ggml_cplan ggml_graph_plan(
 #endif
 
     size_t work_size = 0;
+    size_t mm_weight_bytes = 0;
 
     struct ggml_cplan cplan;
     memset(&cplan, 0, sizeof(struct ggml_cplan));
@@ -2840,6 +3162,14 @@ struct ggml_cplan ggml_graph_plan(
         const int n_tasks = ggml_get_n_tasks(node, n_threads);
 
         max_tasks = MAX(max_tasks, n_tasks);
+
+        // mm-invoke: the decode step's weight working set. Summed over every matmul weight
+        // the graph reads, which is what decides whether the weights are cache-resident;
+        // the size of any ONE matmul does not (the largest single weight is 1.7 MB on the
+        // synthetic models and 4.4 MB on BitNet, so a per-matrix test separates nothing).
+        if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) && node->src[0]) {
+            mm_weight_bytes += ggml_nbytes(node->src[0]);
+        }
 
         size_t cur = 0;
 
@@ -2999,7 +3329,24 @@ struct ggml_cplan ggml_graph_plan(
                         size_t n_chunks = n_tasks;
                         size_t decode   = sizeof(float)*(neq2*n_chunks*(2+DV) + n_tasks*(DK + 2*DV));
 
-                        cur += MAX(prefill, decode);
+                        // job 195: exact verify mode (2 to 8 query rows): n_tasks worker temporaries, then the
+                        // partials at decode_kv_chunks chunks (checked arithmetic); job 196: [query][head][chunk]
+                        // (all query rows at once, for the query-parallel path; the row-serial path uses row 0's)
+                        size_t verify = 0;
+                        const int64_t nq = node->src[0]->ne[1];
+                        if (spec_verify && nq >= 2 && nq <= GGML_J218_VMAX) {
+                            size_t np = 0, nw = 0;
+                            const size_t per_thread = (size_t) (DK + 2*DV) + CACHE_LINE_SIZE/sizeof(float);
+                            if (__builtin_mul_overflow((size_t) nq * (size_t) neq2, (size_t) decode_kv_chunks, &np) ||
+                                __builtin_mul_overflow(np, (size_t) (2 + DV), &np) ||
+                                __builtin_mul_overflow((size_t) n_tasks, per_thread, &nw) ||
+                                __builtin_add_overflow(np, nw, &np) ||
+                                __builtin_mul_overflow(np, sizeof(float), &verify)) {
+                                GGML_ABORT("flash attention verify scratch size overflows");
+                            }
+                        }
+
+                        cur += MAX(MAX(prefill, decode), verify);
                     } break;
                 case GGML_OP_FLASH_ATTN_BACK:
                     {
@@ -3047,6 +3394,27 @@ struct ggml_cplan ggml_graph_plan(
         work_size = MAX(work_size, cur);
     }
 
+    // mm-invoke change 4: ONE WORK-BUFFER REGION PER CONCURRENT NODE.
+    //
+    // Upstream sizes ONE work buffer to the largest single node's requirement and hands the
+    // same bytes to every node in turn. That is the reason the persistent schedule found no
+    // slack on a dense decode layer: eleven of its nineteen waits are WBUF waits, and three
+    // of those eleven carry no data dependency at all (Vcur, Kcur and cache_v depend only on
+    // the norm ahead of them). Two nodes that both stage through the same bytes can never be
+    // independent however the graph is shaped.
+    //
+    // With work_slots > 1 the buffer is cut into work_slots regions of the same size and node
+    // n of the graph is given region n % work_slots. The mapping is a pure function of the
+    // node index, so the schedule planner computes the same regions the compute loop uses
+    // without communicating. It costs (work_slots - 1) extra copies of the single largest
+    // node's scratch: at decode that is one quantised activation row, kilobytes.
+    const int wslots = ggml_wbuf_slots();
+    size_t    wregion = 0;
+    if (wslots > 1 && work_size > 0) {
+        wregion   = GGML_PAD(work_size, CACHE_LINE_SIZE);
+        work_size = wregion * (size_t) wslots;
+    }
+
     if (work_size > 0) {
         work_size += CACHE_LINE_SIZE*(n_threads);
     }
@@ -3055,16 +3423,1550 @@ struct ggml_cplan ggml_graph_plan(
     cplan.n_threads  = MIN(max_tasks, n_threads);
     cplan.work_size  = work_size;
     cplan.work_data  = NULL;
+    cplan.work_region = wregion;
+    cplan.work_slots  = (wregion > 0) ? wslots : 1;
+    cplan.mm_weight_bytes = mm_weight_bytes;
+    cplan.spec_verify      = spec_verify;
+    cplan.decode_kv_chunks = spec_verify ? decode_kv_chunks : 0;
+
+    // GGML_CPU_MM_STATS=1 prints the residency decision, once per distinct working set, so
+    // that a gate can ASSERT the routing rather than infer it from a timing. Thread 0 only
+    // (ggml_graph_plan runs before the pool), and free when the variable is unset.
+    {
+        static int    mm_stats_f    = -1;
+        static size_t mm_stats_last = 0;
+        if (mm_stats_f < 0) {
+            const char * e = getenv("GGML_CPU_MM_STATS");
+            mm_stats_f = (e != NULL && atoi(e) == 1) ? 1 : 0;
+        }
+        if (mm_stats_f && mm_weight_bytes != mm_stats_last) {
+            mm_stats_last = mm_weight_bytes;
+            fprintf(stderr, "mm: weight_working_set=%.2f MB threshold=%.2f MB static1_resident=%s\n",
+                    mm_weight_bytes / 1048576.0,
+                    ggml_mm_static_max_bytes() == (size_t) -1 ? -1.0 : ggml_mm_static_max_bytes() / 1048576.0,
+                    ggml_mm_static_resident(mm_weight_bytes) ? "yes" : "no");
+        }
+    }
 
     return cplan;
 }
 
 
+// ---------------- moe-tail switches ----------------
+// Each of these is read once and then read-only. The getters are lazy so that a
+// caller that reaches ggml-cpu before ggml_cpu_init() still sees the env value,
+// and the lazy init is idempotent: every thread computes the same answer from
+// the same environment, so the race is benign.
+static int ggml_tail_f_rows_flatten = -1;
+static int ggml_tail_f_bcast_scalar = -1;
+static int ggml_tail_f_sumrows_par  = -1;
+static int ggml_tail_f_barrier_run  = -1;
+static int ggml_tail_f_psched      = -1;
+static int ggml_tail_f_mm_chunks    = -1;
+static int ggml_mm_f_parquant       = -1;
+static int ggml_mm_f_static1        = -1;
+static int ggml_mm_f_dispatch       = -1;
+static int ggml_mm_f_wbuf_slots     = -1;
+static long ggml_mm_f_static_max_mb = -1;
+
+// Fork switch: on only when the variable is set to "on" or "1" (unset is off: stock's code path).
+static int ggml_fork_env_on(const char * name) {
+    const char * e = getenv(name);
+    return (e != NULL && (strcmp(e, "on") == 0 || strcmp(e, "1") == 0)) ? 1 : 0;
+}
+
+// ---------------- fork master switch (see fork-switches.h) ----------------
+// The CPU backend's fork switches. A tuning parameter (a chunk count, a size limit) is not listed:
+// it only matters once the switch it tunes is on.
+static const char * const ggml_fork_switch_names[] = {
+    // kernels
+    "GGML_CPU_TQ2_REPACK", "GGML_CPU_TQ2_KERNEL", "GGML_CPU_TQ2_GEMM", "GGML_CPU_Q4K_GEMM", "GGML_CPU_Q6K_GEMM",
+    "GGML_CPU_Q5K_GEMVORDER", "GGML_CPU_MM_Q8TILE", "GGML_CPU_Q8_MULTI", "FMT131", "GGML_CPU_F32_NC",
+    "GGML_CPU_F16CVT_NEON", "GGML_CPU_BF16_NC", "GGML_CPU_EXPF_VEC",
+    // matmul scheduling
+    "GGML_CPU_MMID_GEMM", "GGML_CPU_MMID_COLSTEAL", "GGML_CPU_MMID_COLSTEAL_ROWS", "GGML_CPU_MMID_WSTEAL",
+    "GGML_CPU_MM_GROUP", "GGML_CPU_MM_GROUP_N1", "GGML_CPU_MM_GUIDED", "GGML_CPU_GLU_QUANT", "GGML_CPU_MM_QSPLIT",
+    "GGML_CPU_MM_CHUNK_COLS", "GGML_CPU_MM_TAIL1", "GGML_CPU_MM_SPLIT1", "GGML_CPU_OPTPLAT_C1",
+    // graph loop, fusion and small ops
+    "GGML_CPU_ADDNORM", "GGML_CPU_NORM_ILP", "GGML_CPU_EW_COLSPLIT", "GGML_CPU_CONCAT_ROWS", "GGML_CPU_SMALL_RUN",
+    "GGML_CPU_BARRIER_TREE", "GGML_CPU_ROWS_FLATTEN", "GGML_CPU_BCAST_SCALAR", "GGML_CPU_SUMROWS_PAR",
+    "GGML_CPU_BARRIER_RUN", "GGML_CPU_PSCHED", "GGML_CPU_MM_PARQUANT", "GGML_CPU_MM_STATIC1", "GGML_CPU_MM_DISPATCH",
+    "GGML_CPU_WBUF_SLOTS", "GGML_CPU_XL_PREFETCH",
+    // attention
+    "GGML_CPU_FA_GQA", "GGML_CPU_FA_TILE_GEMM", "GGML_CPU_FA_KVOUTER", "GGML_CPU_FA_ALLHEADS", "GGML_CPU_FA_TILEALIGN",
+    "GGML_CPU_FA_TILEGUIDED", "GGML_CPU_FA_FUSEDROW", "GGML_CPU_FA_BF16", "GGML_CPU_FA_GROUPX", "GGML_CPU_FA_STEAL",
+    "GGML_CPU_FA_COLRED", "GGML_CPU_FA_SINKS", "GGML_CPU_FA_SPARSE", "GGML_CPU_IDX_GEMM", "GGML_CPU_IDX_TILE",
+    "GGML_CPU_IDX_F16", "GGML_CPU_IDX_MK",
+    // exact speculative verify
+    "GGML_CPU_FA_VERIFY", "GGML_CPU_FA_VERIFY_QPAR", "GGML_CPU_FA_VERIFY_MROW", "GGML_CPU_J227_FA_VSTEAL",
+    "GGML_CPU_J227_RUN_VERIFY", "GGML_CPU_J227_TEAM_VERIFY",
+};
+
+static int ggml_fork_f_active = -1;
+
+bool ggml_cpu_fork_active(void) {
+    if (ggml_fork_f_active < 0) {
+        int v = 0;
+        for (size_t i = 0; i < sizeof(ggml_fork_switch_names)/sizeof(ggml_fork_switch_names[0]); i++) {
+            const char * e = getenv(ggml_fork_switch_names[i]);
+            if (e != NULL && e[0] != '\0' && strcmp(e, "off") != 0 && strcmp(e, "0") != 0) { v = 1; break; }
+        }
+        ggml_fork_f_active = v;
+    }
+    return ggml_fork_f_active != 0;
+}
+
+bool ggml_cpu_tq2_repack(void) {
+    static int v = -1;
+    if (v < 0) { v = ggml_fork_env_on("GGML_CPU_TQ2_REPACK"); }
+    return v != 0;
+}
+
+bool ggml_cpu_f32_nc(void) {
+    static int v = -1;
+    if (v < 0) { v = ggml_fork_env_on("GGML_CPU_F32_NC"); }
+    return v != 0;
+}
+
+void ggml_tail_init(void) {
+    ggml_fork_f_active = -1;   // fork: tests re-read the environment between arms
+    ggml_tail_f_rows_flatten = ggml_fork_env_on("GGML_CPU_ROWS_FLATTEN");
+    ggml_tail_f_bcast_scalar = ggml_fork_env_on("GGML_CPU_BCAST_SCALAR");
+    ggml_tail_f_sumrows_par  = ggml_fork_env_on("GGML_CPU_SUMROWS_PAR");
+    ggml_tail_f_barrier_run  = ggml_fork_env_on("GGML_CPU_BARRIER_RUN");
+    ggml_tail_f_psched       = ggml_fork_env_on("GGML_CPU_PSCHED");
+    {
+        const char * e = getenv("GGML_CPU_MM_CHUNKS");
+        int v = e ? atoi(e) : 4;
+        if (v < 1)   v = 1;
+        if (v > 256) v = 256;
+        ggml_tail_f_mm_chunks = v;
+    }
+    ggml_mm_f_parquant = ggml_fork_env_on("GGML_CPU_MM_PARQUANT");
+    ggml_mm_f_static1  = ggml_fork_env_on("GGML_CPU_MM_STATIC1");
+    ggml_mm_f_dispatch = ggml_fork_env_on("GGML_CPU_MM_DISPATCH");
+    {
+        const char * e = getenv("GGML_CPU_MM_STATIC_MAX_MB");
+        long v = e ? atol(e) : 16;
+        if (v < 0) v = 16;
+        ggml_mm_f_static_max_mb = v;
+    }
+    {
+        const char * e = getenv("GGML_CPU_WBUF_SLOTS");
+        int v = e ? atoi(e) : 1;
+        if (v < 1)               v = 1;
+        if (v > GGML_WBUF_SLOTS_MAX) v = GGML_WBUF_SLOTS_MAX;
+        ggml_mm_f_wbuf_slots = v;
+    }
+}
+
+// TQ2_0 kernel selection, same lazy-cached-env shape as the switches above. "old" selects
+// the shift-and-mask unpack, anything else (including unset) selects the mask-only unpack.
+// Both produce identical integer sums; see ggml/src/ggml-cpu/tq2-kernel.h.
+static int ggml_tq2_f_new = -1;
+
+void ggml_tq2_kernel_init(void) {
+    ggml_fork_f_active = -1;   // fork: tests re-read the environment between arms
+    const char * e = getenv("GGML_CPU_TQ2_KERNEL");
+    ggml_tq2_f_new = (e != NULL && strcmp(e, "new") == 0) ? 1 : 0;   // fork: "new" opts in; unset keeps the shift-and-mask unpack
+}
+
+bool ggml_tq2_kernel_new(void) { if (ggml_tq2_f_new < 0) ggml_tq2_kernel_init(); return ggml_tq2_f_new != 0; }
+
+// MUL_MAT_ID batched expert GEMM selection, same lazy-cached-env shape as the switches
+// above. See ggml/src/ggml-cpu/mmid-gemm.h for what the three settings mean and why the
+// default is not simply "batch wherever the path is eligible".
+static int ggml_mmid_f_gemm = -1;
+
+void ggml_cpu_mmid_gemm_init(void) {
+    ggml_fork_f_active = -1;   // fork: tests re-read the environment between arms
+    const char * e = getenv("GGML_CPU_MMID_GEMM");
+    int v = GGML_MMID_GEMM_OFF;   // fork: off unless set
+    if (e != NULL) {
+        if      (strcmp(e, "off")  == 0) v = GGML_MMID_GEMM_OFF;
+        else if (strcmp(e, "on")   == 0) v = GGML_MMID_GEMM_FAST;
+        else if (strcmp(e, "safe") == 0) v = GGML_MMID_GEMM_SAFE;
+    }
+    ggml_mmid_f_gemm = v;
+}
+
+int ggml_cpu_mmid_gemm_mode(void) { if (ggml_mmid_f_gemm < 0) ggml_cpu_mmid_gemm_init(); return ggml_mmid_f_gemm; }
+
+// Job 124 switches. See ggml/src/ggml-cpu/bank-switches.h.
+static int ggml_bank_f_q6k_r8 = -1;
+static int ggml_bank_f_qsplit = -1;
+static int ggml_j128_f_tq2 = -1;
+
+void ggml_cpu_bank_switches_init(void) {
+    ggml_fork_f_active = -1;   // fork: tests re-read the environment between arms
+    const char * e = getenv("GGML_CPU_Q6K_GEMM");
+    // job 128: the value is a mode, 0 off, 1 r8 (default), 2 dx, 3 db, 4 a, 5 aa, 6 abp
+    ggml_bank_f_q6k_r8 = (e == NULL) ? 0 : strcmp(e, "off") == 0 ? 0 : strcmp(e, "dx") == 0 ? 2 : strcmp(e, "db") == 0 ? 3 :
+                         strcmp(e, "a") == 0 ? 4 : strcmp(e, "aa") == 0 ? 5 : strcmp(e, "abp") == 0 ? 6 : strcmp(e, "r8") == 0 ? 1 : 0;
+    e = getenv("GGML_CPU_TQ2_GEMM");   // 0 base (default), 2 dx, 3 db, 4 c, 5 dl, 6 dlb, 7 df
+    ggml_j128_f_tq2 = (e == NULL) ? 0 : strcmp(e, "dx") == 0 ? 2 : strcmp(e, "db") == 0 ? 3 : strcmp(e, "c") == 0 ? 4 :
+                      strcmp(e, "dl") == 0 ? 5 : strcmp(e, "dlb") == 0 ? 6 : strcmp(e, "df") == 0 ? 7 : strcmp(e, "f") == 0 ? 9 : 0;   // f (9): job 128n; the pr track (8) is not in this build
+    e = getenv("GGML_CPU_MM_QSPLIT");
+    ggml_bank_f_qsplit = (e != NULL && strcmp(e, "blocks") == 0) ? 1 : 0;   // fork: "blocks" opts in
+}
+
+// Job 129 switches. See ggml/src/ggml-cpu/outside-switches.h.
+static int ggml_out_f_group   = -1;
+static int ggml_out_f_addnorm = -1;
+static int ggml_out_f_fagqa   = -1;
+static int ggml_out_f_normilp = -1;
+static int ggml_out_f_guided  = -1;
+static int ggml_out_f_gluq    = -1;
+static int ggml_out_f_fatile  = -1;
+static int ggml_out_f_kvouter = -1;
+static int ggml_out_f_ewcol   = -1;
+static int ggml_out_f_mmidcs  = -1;
+static int ggml_out_f_mmidcsr = -1;   // job 134: GGML_CPU_MMID_COLSTEAL_ROWS
+static int ggml_out_f_grpn1   = -1;
+static int ggml_out_f_fabf16  = -1;
+static int ggml_out_f_allh    = -1;
+static int ggml_out_f_talign  = -1;
+static int ggml_out_f_fusedrow = -1;
+static int ggml_out_f_tguided = -1;
+static int ggml_out_f_gmin    = 32;
+static int ggml_out_f_gdiv    = 2;
+static int ggml_out_f_gcols   = 0;   // job 138e: GGML_CPU_MM_GUIDED_COLS (0 = no threshold)
+static int ggml_out_f_tail1   = -1;  // job 139: GGML_CPU_MM_TAIL1 bits (1 = nobar, 2 = gen); default 0 (off)
+static int ggml_out_f_tail1k  = 8192; // job 139: GGML_CPU_MM_TAIL1_KMAX
+
+static int ggml_out_env_on(const char * name) {   // fork: on only when set to "on" (unset is off)
+    const char * e = getenv(name);
+    return (e != NULL && strcmp(e, "on") == 0) ? 1 : 0;
+}
+void ggml_cpu_outside_switches_init(void) {
+    ggml_fork_f_active = -1;   // fork: tests re-read the environment between arms
+    ggml_out_f_group   = ggml_out_env_on("GGML_CPU_MM_GROUP");
+    ggml_out_f_addnorm = ggml_out_env_on("GGML_CPU_ADDNORM");
+    ggml_out_f_fagqa   = ggml_out_env_on("GGML_CPU_FA_GQA");
+    ggml_out_f_normilp = ggml_out_env_on("GGML_CPU_NORM_ILP");
+    ggml_out_f_guided  = ggml_out_env_on("GGML_CPU_MM_GUIDED");
+    ggml_out_f_gluq    = ggml_out_env_on("GGML_CPU_GLU_QUANT");
+    ggml_out_f_fatile  = ggml_out_env_on("GGML_CPU_FA_TILE_GEMM");
+    ggml_out_f_kvouter = ggml_out_env_on("GGML_CPU_FA_KVOUTER");
+    // job 131a: within run-to-run variation at 1 and 4 users -> default OFF, "on" enables
+    { const char * e = getenv("GGML_CPU_EW_COLSPLIT"); ggml_out_f_ewcol = (e != NULL && strcmp(e, "on") == 0) ? 1 : 0; }
+    ggml_out_f_mmidcs  = ggml_out_env_on("GGML_CPU_MMID_COLSTEAL");
+    { const char * e = getenv("GGML_CPU_MM_GROUP_N1"); ggml_out_f_grpn1 = (e != NULL && strcmp(e, "on") == 0) ? 1 : 0; }   // job 131a: default OFF
+    ggml_out_f_allh    = ggml_out_env_on("GGML_CPU_FA_ALLHEADS");
+    ggml_out_f_talign  = ggml_out_env_on("GGML_CPU_FA_TILEALIGN");
+    ggml_out_f_fusedrow = ggml_out_env_on("GGML_CPU_FA_FUSEDROW");
+    ggml_out_f_tguided = ggml_out_env_on("GGML_CPU_FA_TILEGUIDED");
+    { const char * e = getenv("GGML_CPU_FA_BF16"); ggml_out_f_fabf16 = (e != NULL && strcmp(e, "on") == 0) ? 1 : 0; }   // NOT IDENTICAL: default OFF
+    { const char * e = getenv("GGML_CPU_MMID_COLSTEAL_ROWS"); ggml_out_f_mmidcsr = (e != NULL && strcmp(e, "on") == 0) ? 1 : 0; }   // job 134, default OFF
+    { const char * e = getenv("GGML_CPU_MM_GUIDED_MIN"); int v = e ? atoi(e) : 32; ggml_out_f_gmin = v < 1 ? 1 : v; }
+    { const char * e = getenv("GGML_CPU_MM_GUIDED_DIV"); int v = e ? atoi(e) : 2;  ggml_out_f_gdiv = v < 1 ? 1 : (v > 64 ? 64 : v); }
+    { const char * e = getenv("GGML_CPU_MM_GUIDED_COLS"); int v = e ? atoi(e) : 0; ggml_out_f_gcols = v < 0 ? 0 : v; }
+    { // job 139: GGML_CPU_MM_TAIL1 = off (default) | on | a comma list of nobar, gen
+        const char * e = getenv("GGML_CPU_MM_TAIL1"); int v = 0;
+        if (e != NULL) {
+            if (strcmp(e, "on") == 0) { v = 3; }
+            else { if (strstr(e, "nobar") != NULL) { v |= 1; } if (strstr(e, "gen") != NULL) { v |= 2; } }
+        }
+        ggml_out_f_tail1 = v;
+    }
+    { const char * e = getenv("GGML_CPU_MM_TAIL1_KMAX"); int v = e ? atoi(e) : 8192; ggml_out_f_tail1k = v < 0 ? 0 : v; }
+}
+bool ggml_cpu_fa_tileguided(void) { if (ggml_out_f_tguided < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_tguided != 0; }
+bool ggml_cpu_fa_fusedrow(void)   { if (ggml_out_f_fusedrow < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_fusedrow != 0; }
+// Job 144 (GGML_CPU_MM_SPLIT1 = off (default) | mxfp4 | q8_0 | all, or a comma list): at one row, a
+// static contiguous per-thread column split for the named weight types, whatever the weight working set
+// (the mm-invoke static split applies only to resident weights), and for MUL_MAT_ID at fewer items than
+// threads the static per-expert column slice instead of COLSTEAL's counter. ik_llama.cpp's decode split.
+// GGML_CPU_MM_SPLIT1_STATS=1 prints, at exit, how many dense and MUL_MAT_ID one-row calls took it.
+static int ggml_out_f_split1 = -1;   // bit 0: mxfp4, bit 1: q8_0
+atomic_long ggml_split1_n_dense = 0, ggml_split1_n_mmid = 0;
+static void ggml_split1_stats_print(void) {
+    fprintf(stderr, "MM_SPLIT1 stats: dense one-row calls %ld, MUL_MAT_ID calls %ld\n",
+            (long) atomic_load(&ggml_split1_n_dense), (long) atomic_load(&ggml_split1_n_mmid));
+}
+static void ggml_split1_init(void) {
+    const char * e = getenv("GGML_CPU_MM_SPLIT1"); int v = 0;
+    if (e) {
+        if (strstr(e, "all"))   { v = 3; }
+        if (strstr(e, "mxfp4")) { v |= 1; }
+        if (strstr(e, "q8_0"))  { v |= 2; }
+    }
+    ggml_out_f_split1 = v;
+    const char * st = getenv("GGML_CPU_MM_SPLIT1_STATS");
+    if (st && atoi(st) != 0) { atexit(ggml_split1_stats_print); }
+}
+bool ggml_cpu_mm_split1(enum ggml_type t) {
+    if (ggml_out_f_split1 < 0) { ggml_split1_init(); }
+    return (t == GGML_TYPE_MXFP4 && (ggml_out_f_split1 & 1)) || (t == GGML_TYPE_Q8_0 && (ggml_out_f_split1 & 2));
+}
+void ggml_cpu_mm_split1_count(int mmid) {
+    if (mmid) { atomic_fetch_add(&ggml_split1_n_mmid, 1); } else { atomic_fetch_add(&ggml_split1_n_dense, 1); }
+}
+
+// job 145: two exact (byte-identical) aarch64 paths, each default off.
+//   GGML_CPU_F16CVT_NEON=on : ggml_cpu_fp32_to_fp16 via NEON FCVTN plus a NaN blend (A)
+//   GGML_CPU_BF16_NC=on     : BF16 x BF16 mul_mat rows through ggml_vec_dot_bf16_nc (B)
+//   GGML_CPU_J145_STATS=1   : print the engagement counters at exit (registered once)
+static int ggml_out_f_j145 = -1;   // bit 0: A, bit 1: B, bit 2: stats
+atomic_long ggml_j145_n_cvt = 0, ggml_j145_n_cvt_vals = 0, ggml_j145_n_bf16 = 0;
+static void ggml_j145_stats_print(void) {
+    fprintf(stderr, "job145 stats: f16cvt_neon calls %ld values %ld; bf16_nc rows %ld\n",
+            (long) atomic_load(&ggml_j145_n_cvt), (long) atomic_load(&ggml_j145_n_cvt_vals),
+            (long) atomic_load(&ggml_j145_n_bf16));
+}
+static void ggml_j145_init(void) {
+    static atomic_int once = 0;
+    int v = 0;
+    const char * a = getenv("GGML_CPU_F16CVT_NEON"); if (a && (!strcmp(a, "on") || !strcmp(a, "1"))) { v |= 1; }
+    const char * b = getenv("GGML_CPU_BF16_NC");     if (b && (!strcmp(b, "on") || !strcmp(b, "1"))) { v |= 2; }
+    const char * st = getenv("GGML_CPU_J145_STATS"); if (st && atoi(st) != 0) { v |= 4; }
+    int expected = 0;
+    if ((v & 4) && atomic_compare_exchange_strong(&once, &expected, 1)) { atexit(ggml_j145_stats_print); }
+    ggml_out_f_j145 = v;
+}
+bool ggml_cpu_f16cvt_neon(void) { if (ggml_out_f_j145 < 0) { ggml_j145_init(); } return (ggml_out_f_j145 & 1) != 0; }
+bool ggml_cpu_bf16_nc(void)     { if (ggml_out_f_j145 < 0) { ggml_j145_init(); } return (ggml_out_f_j145 & 2) != 0; }
+bool ggml_cpu_j145_stats(void)  { if (ggml_out_f_j145 < 0) { ggml_j145_init(); } return (ggml_out_f_j145 & 4) != 0; }
+void ggml_cpu_j145_count_bf16(long rows) { atomic_fetch_add(&ggml_j145_n_bf16, rows); }
+bool ggml_cpu_fa_tilealign(void)  { if (ggml_out_f_talign < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_talign != 0; }
+bool ggml_cpu_fa_allheads(void)   { if (ggml_out_f_allh < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_allh != 0; }
+bool ggml_cpu_fa_bf16(void)       { if (ggml_out_f_fabf16 < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_fabf16 != 0; }
+bool ggml_cpu_mm_group_n1(void)   { if (ggml_out_f_grpn1 < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_grpn1 != 0; }
+bool ggml_cpu_mmid_colsteal(void) { if (ggml_out_f_mmidcs < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_mmidcs != 0; }
+bool ggml_cpu_mm_tail1_nobar(void) { if (ggml_out_f_tail1 < 0) ggml_cpu_outside_switches_init(); return (ggml_out_f_tail1 & 1) != 0; }
+bool ggml_cpu_mm_tail1_gen(void)   { if (ggml_out_f_tail1 < 0) ggml_cpu_outside_switches_init(); return (ggml_out_f_tail1 & 2) != 0; }
+int  ggml_cpu_mm_tail1_kmax(void)  { if (ggml_out_f_tail1 < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_tail1k; }
+bool ggml_cpu_mmid_colsteal_rows(void) { if (ggml_out_f_mmidcs < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_mmidcsr > 0; }
+bool ggml_cpu_ew_colsplit(void)   { if (ggml_out_f_ewcol < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_ewcol != 0; }
+bool ggml_cpu_fa_kvouter(void)    { if (ggml_out_f_kvouter < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_kvouter != 0; }
+bool ggml_cpu_fa_tile_gemm(void)  { if (ggml_out_f_fatile < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_fatile != 0; }
+bool ggml_cpu_glu_quant(void)     { if (ggml_out_f_gluq < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_gluq != 0; }
+bool ggml_cpu_mm_guided(void)     { if (ggml_out_f_guided < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_guided != 0; }
+int  ggml_cpu_mm_guided_min(void) { if (ggml_out_f_guided < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_gmin; }
+int  ggml_cpu_mm_guided_div(void) { if (ggml_out_f_guided < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_gdiv; }
+// job 138e: the guided schedule only when each thread has at least GGML_CPU_MM_GUIDED_COLS columns
+bool ggml_cpu_mm_guided_for(long long ncols, int nth) { if (ggml_out_f_guided < 0) ggml_cpu_outside_switches_init();
+    return ggml_out_f_guided != 0 && nth > 1 && (ggml_out_f_gcols == 0 || ncols >= (long long) ggml_out_f_gcols * nth); }
+bool ggml_cpu_norm_ilp(void) { if (ggml_out_f_normilp < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_normilp != 0; }
+bool ggml_cpu_mm_group(void) { if (ggml_out_f_group   < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_group   != 0; }
+bool ggml_cpu_addnorm(void)  { if (ggml_out_f_addnorm < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_addnorm != 0; }
+bool ggml_cpu_fa_gqa(void)   { if (ggml_out_f_fagqa   < 0) ggml_cpu_outside_switches_init(); return ggml_out_f_fagqa   != 0; }
+
+bool ggml_cpu_q6k_gemm_r8(void)      { if (ggml_bank_f_q6k_r8 < 0) ggml_cpu_bank_switches_init(); return ggml_bank_f_q6k_r8 != 0; }
+int  ggml_cpu_q6k_gemm_mode(void)    { if (ggml_bank_f_q6k_r8 < 0) ggml_cpu_bank_switches_init(); return ggml_bank_f_q6k_r8; }
+int  ggml_cpu_tq2_gemm_mode(void)    { if (ggml_bank_f_q6k_r8 < 0) ggml_cpu_bank_switches_init(); return ggml_j128_f_tq2; }
+bool ggml_cpu_mm_qsplit_blocks(void) { if (ggml_bank_f_qsplit < 0) ggml_cpu_bank_switches_init(); return ggml_bank_f_qsplit != 0; }
+
+bool ggml_tail_rows_flatten(void) { if (ggml_tail_f_rows_flatten < 0) ggml_tail_init(); return ggml_tail_f_rows_flatten != 0; }
+bool ggml_tail_bcast_scalar(void) { if (ggml_tail_f_bcast_scalar < 0) ggml_tail_init(); return ggml_tail_f_bcast_scalar != 0; }
+bool ggml_tail_sumrows_par (void) { if (ggml_tail_f_sumrows_par  < 0) ggml_tail_init(); return ggml_tail_f_sumrows_par  != 0; }
+bool ggml_tail_barrier_run (void) { if (ggml_tail_f_barrier_run  < 0) ggml_tail_init(); return ggml_tail_f_barrier_run  != 0; }
+bool ggml_psched_enabled   (void) { if (ggml_tail_f_psched       < 0) ggml_tail_init(); return ggml_tail_f_psched       != 0; }
+int  ggml_tail_mm_chunks   (void) { if (ggml_tail_f_mm_chunks    < 0) ggml_tail_init(); return ggml_tail_f_mm_chunks;        }
+bool ggml_mm_parquant      (void) { if (ggml_mm_f_parquant       < 0) ggml_tail_init(); return ggml_mm_f_parquant       != 0; }
+bool ggml_mm_static1       (void) { if (ggml_mm_f_static1        < 0) ggml_tail_init(); return ggml_mm_f_static1        != 0; }
+bool ggml_mm_dispatch      (void) { if (ggml_mm_f_dispatch       < 0) ggml_tail_init(); return ggml_mm_f_dispatch       != 0; }
+int  ggml_wbuf_slots       (void) { if (ggml_mm_f_wbuf_slots     < 0) ggml_tail_init(); return ggml_mm_f_wbuf_slots;          }
+size_t ggml_mm_static_max_bytes(void) {
+    if (ggml_mm_f_static_max_mb < 0) ggml_tail_init();
+    return ggml_mm_f_static_max_mb == 0 ? (size_t) -1 : (size_t) ggml_mm_f_static_max_mb * 1024 * 1024;
+}
+
+bool ggml_mm_static_resident(size_t mm_weight_bytes) {
+    return mm_weight_bytes > 0 && mm_weight_bytes <= ggml_mm_static_max_bytes();
+}
+
+// ---------------- moe-tail: pool-wide barrier elision for row-local runs ----------------
+//
+// The graph loop takes one pool-wide barrier after every computed node. A barrier
+// is only needed when a node reads bytes that a DIFFERENT thread wrote in the node
+// before it. For a run of consecutive elementwise nodes that all partition the same
+// number of rows with the same ceil-div block split, and whose only in-run sources
+// are whole earlier in-run outputs of identical shape and stride, thread t reads in
+// node k+1 exactly the rows it wrote in node k, so the barrier between them orders
+// nothing and can be dropped.
+//
+// The predicate is a pure function of the graph, the tensor addresses and nth, so
+// every thread computes the same run boundaries without communicating. It is
+// deliberately narrow:
+//
+//   - every node in the run is ADD, SUB, MUL or DIV on f32. RMS_NORM is DELIBERATELY
+//     excluded even though its flattened partition matches, because the CPU backend
+//     fuses RMS_NORM with the MUL after it: the node that actually gets written is
+//     then the MUL's destination and the weight it reads is the MUL's source, neither
+//     of which appears in the RMS_NORM node this scan can see. Admitting it would mean
+//     duplicating the fusion predicate here to know which tensors are really touched.
+//     ADD, SUB, MUL and DIV never fuse, so the run is exactly what the scan inspects.
+//   - every destination in the run is contiguous f32 with the same ne and nb, so
+//     row r of one is row r of another at the same byte offset and therefore the
+//     same thread.
+//   - every source of every node in the run is either one of those destinations
+//     (same tensor, same shape) or a tensor whose byte span is disjoint from all of
+//     them, so nothing a thread reads can be being written by another thread.
+//   - disabled entirely when an abort callback is installed, because abort is polled
+//     per node by thread 0 alone and a run lets threads sit on different nodes.
+//
+// On with GGML_CPU_BARRIER_RUN=on (off when unset). No arithmetic changes in either setting.
+
+#define GGML_TAIL_RUN_MAX 32
+
+static bool ggml_tail_node_live(const struct ggml_tensor * n) {
+    return !ggml_op_is_empty(n->op) && (n->flags & GGML_TENSOR_FLAG_COMPUTE) != 0;
+}
+
+static bool ggml_tail_elem_op(const struct ggml_tensor * n) {
+    switch (n->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+            return true;
+        default:
+            return false;
+    }
+}
+
+static bool ggml_tail_disjoint(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (a->data == NULL || b->data == NULL) {
+        return false;
+    }
+    const char * alo = (const char *) a->data;
+    const char * ahi = alo + ggml_nbytes(a);
+    const char * blo = (const char *) b->data;
+    const char * bhi = blo + ggml_nbytes(b);
+    return ahi <= blo || bhi <= alo;
+}
+
+// dst-shape compatibility: same type, contiguous, identical ne and nb
+static bool ggml_tail_same_layout(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    if (a->type != b->type) return false;
+    for (int i = 0; i < GGML_MAX_DIMS; i++) {
+        if (a->ne[i] != b->ne[i] || a->nb[i] != b->nb[i]) return false;
+    }
+    return true;
+}
+
+// Index one past the last node of the elision run that starts at node_n.
+// The barrier after node k may be skipped for node_n <= k < end-1.
+static int ggml_tail_run_end(const struct ggml_cgraph * cgraph, int node_n, int nth) {
+    const struct ggml_tensor * first = cgraph->nodes[node_n];
+
+    // job 131: with fewer rows than threads a column-split elementwise op does not own rows, so it
+    // cannot be part of a row-aligned run
+    if (ggml_cpu_ew_colsplit() && ggml_nrows(first) < nth) {
+        return node_n + 1;
+    }
+
+    if (!ggml_tail_elem_op(first) || first->type != GGML_TYPE_F32 || !ggml_is_contiguous(first)) {
+        return node_n + 1;
+    }
+
+    // destinations written inside the run, and the sources it reads from outside it
+    const struct ggml_tensor * dsts[GGML_TAIL_RUN_MAX];
+    const struct ggml_tensor * srcs[GGML_TAIL_RUN_MAX*GGML_MAX_SRC];
+    int n_dst = 0;
+    int n_src = 0;
+
+    dsts[n_dst++] = first;
+    for (int i = 0; i < GGML_MAX_SRC; i++) {
+        if (first->src[i] != NULL) {
+            srcs[n_src++] = first->src[i];
+        }
+    }
+
+    // `scan` walks forward, `run_end` is one past the last node ADMITTED to the run.
+    // They are different because views and NOPs are stepped over: the graph loop reaches
+    // them without taking a barrier, so the scan must look through them to find the next
+    // real node, but looking through them must NOT on its own extend the run. Returning
+    // the scan cursor instead of the admitted end was a live defect: a single-node run
+    // followed by views then a node of a different shape would have had its barrier
+    // skipped, and the node after the views would read rows another thread had not
+    // written yet. test-moe-tail-identity catches it at one token with two threads.
+    int scan    = node_n + 1;
+    int run_end = node_n + 1;
+
+    while (scan < cgraph->n_nodes && n_dst < GGML_TAIL_RUN_MAX) {
+        const struct ggml_tensor * c = cgraph->nodes[scan];
+
+        if (!ggml_tail_node_live(c)) {
+            scan++;
+            continue;
+        }
+
+        if (!ggml_tail_elem_op(c) ||
+            c->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(c) ||
+            !ggml_tail_same_layout(c, first)) {
+            break;
+        }
+
+        bool ok = true;
+
+        // 1. every source of c is either a destination the run already wrote, which has
+        //    the same layout and is therefore row-aligned with c, or a tensor the run
+        //    never writes.
+        for (int i = 0; i < GGML_MAX_SRC && ok; i++) {
+            const struct ggml_tensor * sc = c->src[i];
+            if (sc == NULL) {
+                continue;
+            }
+            bool is_run_dst = false;
+            for (int d = 0; d < n_dst; d++) {
+                if (sc == dsts[d]) { is_run_dst = true; break; }
+            }
+            if (is_run_dst) {
+                continue;
+            }
+            for (int d = 0; d < n_dst; d++) {
+                if (!ggml_tail_disjoint(sc, dsts[d])) { ok = false; break; }
+            }
+            // c must not write over a source it does not own: an in-place node whose
+            // source is the same tensor would have been caught as a run destination
+            if (ok && !ggml_tail_disjoint(sc, c)) {
+                ok = false;
+            }
+            if (!ok) {
+                break;
+            }
+        }
+
+        // 2. c's destination must not land on bytes an EARLIER node of the run still
+        //    reads. The graph allocator is free to hand c the buffer of a tensor whose
+        //    last use was that earlier node, and without the barrier a thread that has
+        //    moved on to c would overwrite it under a thread still inside that node.
+        for (int i = 0; i < n_src && ok; i++) {
+            bool is_run_dst = false;
+            for (int d = 0; d < n_dst; d++) {
+                if (srcs[i] == dsts[d]) { is_run_dst = true; break; }
+            }
+            if (is_run_dst) {
+                continue;
+            }
+            if (!ggml_tail_disjoint(srcs[i], c)) {
+                ok = false;
+            }
+        }
+
+        // 3. two destinations in the run are the same tensor, an exact alias of each
+        //    other, or disjoint. The exact-alias case is the common one: the graph
+        //    allocator writes an ADD chain in place, so node k+1's destination is node
+        //    k's buffer. Both have the layout of first, so the same base pointer means
+        //    row r is the same bytes in both and therefore the same thread. A PARTIAL
+        //    overlap would not have that property and ends the run.
+        for (int d = 0; d < n_dst && ok; d++) {
+            if (c == dsts[d] || c->data == dsts[d]->data) {
+                continue;
+            }
+            if (!ggml_tail_disjoint(c, dsts[d])) { ok = false; }
+        }
+
+        if (!ok) {
+            break;
+        }
+
+        dsts[n_dst++] = c;
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            if (c->src[i] != NULL && n_src < (int)(sizeof(srcs)/sizeof(srcs[0]))) {
+                srcs[n_src++] = c->src[i];
+            }
+        }
+        scan++;
+        run_end = scan;
+    }
+
+    return run_end;
+}
+
 // Try to fuse the current node with subsequent nodes for better performance.
 // Returns the number of nodes skipped by fusion (>=1), or 0 if no fusion was applied.
 static bool ggml_cpu_disable_fusion = false;  // initialized once in ggml_cpu_init(), read-only afterwards
 
+// The fusion PREDICATE, with no side effects: the number of EXTRA graph nodes the
+// fusion at node_n would consume, or 0 for no fusion. Split out of the executor below
+// so the persistent schedule can predict the node stream the graph loop will walk
+// without duplicating the conditions. Both callers go through this one function.
+int  ggml_repack_mm_group_key(const struct ggml_tensor * op);
+void ggml_repack_mm_group_forward(struct ggml_compute_params * params, struct ggml_tensor ** ops, int n);
+void ggml_repack_mm_glu_forward(struct ggml_compute_params * params, struct ggml_tensor * glu, struct ggml_tensor * mm);
+
+// A fused kernel writes its output rows while other threads may still be reading their own rows
+// of the fused group's inputs, with no barrier between. Unfused, the graph allocator is free to
+// place an output over an input that died at the previous node, at ANY offset (it plans for a
+// barrier there). So a fusion is admitted only when every output either shares no bytes with
+// every input, or is that input exactly (same address, type, ne and nb: in place, row r over row
+// r, written by the thread that read it). Found as the k = 4 Qwen3-30B-A3B prefill fault: in the
+// last layer the RMS_NORM/MUL output was placed 65.5 rows into the freed second source of the ADD,
+// and the ADD + RMS_NORM + MUL fusion overwrote rows other threads had not yet read.
+// GGML_CPU_FUSE_ALIAS_STATS=1 prints, at exit, how many times a fusion was declined for this
+// reason (counted per predicate evaluation, so once per thread and per planner that asks; zero
+// means the guard changed nothing in that process).
+static atomic_int ggml_fuse_alias_declined = 0;
+static void ggml_fuse_alias_stats_print(void) {
+    fprintf(stderr, "ggml_cpu: fusions declined for output/input overlap: %d\n", atomic_load(&ggml_fuse_alias_declined));
+}
+static bool ggml_cpu_fuse_alias_declined(void) {
+    atomic_fetch_add(&ggml_fuse_alias_declined, 1);
+    return false;
+}
+
+static bool ggml_cpu_fuse_alias_ok(const struct ggml_tensor * out, const struct ggml_tensor * in) {
+    if (out->data == NULL || in->data == NULL) {
+        return ggml_cpu_fuse_alias_declined();
+    }
+    const char * o0 = (const char *) out->data, * o1 = o0 + ggml_nbytes(out);
+    const char * i0 = (const char *) in->data,  * i1 = i0 + ggml_nbytes(in);
+    if (o1 <= i0 || i1 <= o0) {
+        return true;
+    }
+    if (out->data != in->data || out->type != in->type) {
+        return ggml_cpu_fuse_alias_declined();
+    }
+    for (int d = 0; d < GGML_MAX_DIMS; d++) {
+        if (out->ne[d] != in->ne[d] || out->nb[d] != in->nb[d]) {
+            return ggml_cpu_fuse_alias_declined();
+        }
+    }
+    return true;
+}
+
+// RMS_NORM at node_n followed by a MUL that the RMS_NORM + MUL fusion accepts
+static bool ggml_cpu_rms_mul_fusable(const struct ggml_cgraph * cgraph, int node_n) {
+    struct ggml_tensor * node = cgraph->nodes[node_n];
+    const enum ggml_op fuse_ops[] = { GGML_OP_RMS_NORM, GGML_OP_MUL };
+    if (ggml_can_fuse(cgraph, node_n, fuse_ops, 2)) {
+        struct ggml_tensor * mul_node = cgraph->nodes[node_n + 1];
+        const struct ggml_tensor * mul_w = (mul_node->src[0] == node)
+            ? mul_node->src[1] : mul_node->src[0];
+        if (node->src[0]->type  == GGML_TYPE_F32 &&
+            mul_node->type      == GGML_TYPE_F32 &&
+            mul_w->type         == GGML_TYPE_F32 &&
+            mul_w->ne[0]        == node->ne[0]   &&
+            mul_w->nb[0]        == sizeof(float) &&
+            ggml_cpu_fuse_alias_ok(mul_node, node->src[0]) &&
+            ggml_cpu_fuse_alias_ok(mul_node, mul_w)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int ggml_cpu_fuse_len(
+        const struct ggml_cgraph * cgraph,
+        const struct ggml_cplan  * cplan,
+        const int node_n) {
+
+    if (ggml_cpu_disable_fusion || cplan->use_ref) {
+        return 0;
+    }
+
+    struct ggml_tensor * node = cgraph->nodes[node_n];
+
+    if (node->op == GGML_OP_MUL_MAT && ggml_cpu_mm_group()) {
+        // job 129: shared-input matmul group (see outside-switches.h)
+        const int key = ggml_repack_mm_group_key(node);
+        if (key >= 0) {
+            // members may be separated by empty ops (views, reshapes), which are consumed with
+            // them; the group always ends on a member
+            int nf = 0, members = 1;
+            for (int j = node_n + 1; j < cgraph->n_nodes && members < 8; j++) {
+                const struct ggml_tensor * nx = cgraph->nodes[j];
+                if (ggml_op_is_empty(nx->op)) {
+                    continue;
+                }
+                if (nx->op != GGML_OP_MUL_MAT || nx->src[1] != node->src[1] ||
+                    (nx->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || ggml_repack_mm_group_key(nx) != key) {
+                    break;
+                }
+                nf = j - node_n;
+                members++;
+            }
+            return nf;
+        }
+        return 0;
+    }
+
+    if (node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU && ggml_cpu_glu_quant()) {
+        // job 129: SWIGLU computed inside the next matmul's activation quantisation
+        for (int j = node_n + 1; j < cgraph->n_nodes; j++) {
+            const struct ggml_tensor * nx = cgraph->nodes[j];
+            if (ggml_op_is_empty(nx->op)) {
+                continue;
+            }
+            if (nx->op == GGML_OP_MUL_MAT && nx->src[1] == node && (nx->flags & GGML_TENSOR_FLAG_COMPUTE) &&
+                ggml_repack_mm_group_key(nx) >= 0 &&
+                node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 &&
+                (node->src[1] == NULL || node->src[1]->type == GGML_TYPE_F32) &&
+                node->ne[0] % 256 == 0 && node->nb[1] == (size_t) node->ne[0] * sizeof(float) &&
+                node->ne[2] == 1 && node->ne[3] == 1 &&
+                ggml_is_contiguous_1(node->src[0]) && (node->src[1] == NULL || ggml_is_contiguous_1(node->src[1]))) {
+                return j - node_n;
+            }
+            break;
+        }
+        return 0;
+    }
+
+    if (node->op == GGML_OP_ADD && ggml_cpu_addnorm() && node_n + 2 < cgraph->n_nodes) {
+        // job 129: ADD + RMS_NORM(of the ADD) + MUL (see outside-switches.h)
+        const struct ggml_tensor * nrm = cgraph->nodes[node_n + 1];
+        if (nrm->op == GGML_OP_RMS_NORM && nrm->src[0] == node &&
+            node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 && node->src[1]->type == GGML_TYPE_F32 &&
+            ggml_are_same_shape(node->src[0], node) && ggml_are_same_shape(node->src[1], node) &&
+            node->nb[0] == sizeof(float) && node->src[0]->nb[0] == sizeof(float) && node->src[1]->nb[0] == sizeof(float) &&
+            (node->flags & GGML_TENSOR_FLAG_COMPUTE) && ggml_cpu_rms_mul_fusable(cgraph, node_n + 1)) {
+            // the fused kernel writes the ADD and the MUL while reading the ADD's two sources and the
+            // MUL weight: no output may overlap an input other than exactly (see ggml_cpu_fuse_alias_ok)
+            const struct ggml_tensor * mul_node = cgraph->nodes[node_n + 2];
+            const struct ggml_tensor * mul_w    = (mul_node->src[0] == nrm) ? mul_node->src[1] : mul_node->src[0];
+            const struct ggml_tensor * ins[3]   = { node->src[0], node->src[1], mul_w };
+            for (int i = 0; i < 3; i++) {
+                if (!ggml_cpu_fuse_alias_ok(node, ins[i]) || !ggml_cpu_fuse_alias_ok(mul_node, ins[i])) {
+                    return 0;
+                }
+            }
+            if (!ggml_cpu_fuse_alias_ok(mul_node, node)) {
+                return 0;
+            }
+            return 2;
+        }
+        return 0;
+    }
+
+    if (node->op == GGML_OP_RMS_NORM && ggml_cpu_rms_mul_fusable(cgraph, node_n)) {
+        return 1;
+    }
+
+    return 0;
+}
+
 static int ggml_cpu_try_fuse_ops(
+        const struct ggml_cgraph * cgraph,
+        const int node_n,
+        const struct ggml_compute_params * params,
+        const struct ggml_cplan * cplan) {
+
+    const int nf = ggml_cpu_fuse_len(cgraph, cplan, node_n);
+
+    if (nf > 0) {
+        if (cgraph->nodes[node_n]->op == GGML_OP_MUL_MAT) {
+            struct ggml_tensor * ops[8];
+            int n = 0;
+            for (int j = node_n; j <= node_n + nf; j++) {
+                if (cgraph->nodes[j]->op == GGML_OP_MUL_MAT) { ops[n++] = cgraph->nodes[j]; }
+            }
+            ggml_repack_mm_group_forward((struct ggml_compute_params *) params, ops, n);
+        } else if (cgraph->nodes[node_n]->op == GGML_OP_GLU) {
+            ggml_repack_mm_glu_forward((struct ggml_compute_params *) params, cgraph->nodes[node_n], cgraph->nodes[node_n + nf]);
+        } else if (cgraph->nodes[node_n]->op == GGML_OP_ADD) {
+            ggml_compute_forward_add_rms_norm_mul_fused(params, cgraph->nodes[node_n], cgraph->nodes[node_n + 1], cgraph->nodes[node_n + 2]);
+        } else if (ggml_cpu_norm_ilp() && ggml_tail_rows_flatten()) {
+            ggml_compute_forward_rms_norm_mul_ilp(params, cgraph->nodes[node_n], cgraph->nodes[node_n + 1]);
+        } else {
+            ggml_compute_forward_rms_norm_mul_fused(params, cgraph->nodes[node_n], cgraph->nodes[node_n + 1]);
+        }
+    }
+
+    return nf;
+}
+
+// ---------------------------------------------------------------------------
+// persistent-sched: a per-layer decode stage schedule.
+//
+// The graph loop takes ONE POOL-WIDE BARRIER after every computed node. That is a
+// rendezvous: every thread waits for the slowest, at every node, whether or not the
+// next node reads anything the slowest thread wrote. On a Maple decode step that is
+// about 1000 barriers, and the v6 big-core profile put thread 0's time inside them
+// at 19 percent of a 64-sequence step.
+//
+// This replaces the unconditional barrier with per-node dependency tracking.
+//
+//   - Every thread publishes a monotone progress counter: prog[t] = the number of
+//     scheduler SLOTS thread t has completed in this graph. Threads walk the slots
+//     of a graph in the same order, so prog[t] > g means thread t has finished its
+//     slice of every slot up to and including g.
+//   - Each slot carries ONE integer, wait[s]: the value every thread's counter must
+//     reach before this thread may start slot s. wait[s] == 0 means no wait at all.
+//     Because the walk is in order and prog is monotone, waiting for the LARGEST
+//     producer subsumes every smaller one, so one integer is the whole dependency
+//     set. The barrier-per-node baseline is exactly wait[s] = s.
+//   - The wait is DIRECTED, not a rendezvous. A thread that is ahead is not dragged
+//     back; a thread whose next slot depends on a slot everybody already passed does
+//     not stop at all. That is the only mechanism here: no arithmetic, no partition
+//     and no reduction order changes.
+//
+// Bit-identity is by construction. Every thread computes the same slice of the same
+// node with the same ith/nth it would have had under the barriers; the only thing
+// that changes is WHEN it is allowed to start. The planner's job is to prove that
+// "when" never lets a thread read bytes another thread has not finished writing, and
+// never lets a thread overwrite bytes another thread is still reading.
+//
+// The three hazard classes the planner checks between slots j < s (ggml_psched_indep_why):
+//
+//   RAW  s reads bytes j wrote.   Disjoint byte spans, or an exact row-aligned alias.
+//   WAR  s writes bytes j reads.  Same test, in the other direction. This is the one
+//        the graph allocator makes necessary: it is free to hand slot s the buffer of
+//        a tensor whose last use was slot j.
+//   WAW  s and j write the same bytes. Disjoint, or an exact row-aligned alias.
+//
+// "Row-aligned" means both slots partition the same number of rows with the same
+// ceil-div block split and write the same layout, so row r belongs to the same thread
+// in both and thread t only ever reads what thread t wrote. That is the condition the
+// moe-tail barrier_run change proved on the eight consecutive expert ADDs, and this
+// admits exactly the same op set for it.
+//
+// Plus one hazard that is not in the graph at all:
+//
+//   WBUF the shared cplan work buffer and the threadpool chunk counter. MUL_MAT
+//        quantises src1 into wdata at a fixed offset and every thread reads it for
+//        the whole node; MUL_MAT_ID keeps its chunk counters there; the per-thread
+//        scratch users (ROPE, SET_ROWS, SOFT_MAX, FLASH_ATTN_EXT, TOP_K) stride
+//        wdata by their OWN per-thread size, so two different such nodes running at
+//        once would overlap whenever their strides differ. So: two nodes that both
+//        touch the work buffer are NEVER independent. This is the 2026-09-14 item 5b
+//        lesson (BitNet PPL 51.4 -> 15600) written down as a rule rather than
+//        rediscovered: the shared chunk counter cannot be primed across a removed
+//        barrier, so no barrier between two work-buffer users is ever removed here.
+//        The matmul's internal barrier is not touched.
+//
+// Anything whose write set is not bounded by its dst, or whose read set is not
+// bounded by its srcs, is not analysed: it gets a full wait before it and everything
+// after it gets a full wait for it, which is exactly the barrier behaviour. So the
+// schedule can never be weaker than the barriers it replaces.
+//
+// On with GGML_CPU_PSCHED=on (off when unset). When it is on it supersedes barrier_run, which
+// it subsumes (an ADD chain is row-aligned at every step, so every intervening wait
+// collapses to the stage entry).
+// ---------------------------------------------------------------------------
+
+#define GGML_PSCHED_MAX_SLOTS 64
+
+struct ggml_psched_stage {
+    int n;
+    int gnode[GGML_PSCHED_MAX_SLOTS]; // graph node index executed at this slot
+    int fuse [GGML_PSCHED_MAX_SLOTS]; // extra graph nodes consumed by fusion here
+    int wait [GGML_PSCHED_MAX_SLOTS]; // progress value every thread must reach, 0 = none
+    int why  [GGML_PSCHED_MAX_SLOTS]; // diagnostic: what stopped the backward scan
+};
+
+// mm-invoke: which work-buffer region a graph node is given. A pure function of the node
+// index, so the compute loop and this planner agree without communicating. Node indices,
+// not slot indices: a fused pair consumes two node indices and takes the region of its
+// first, which is the node the loop passes to ggml_compute_forward.
+int ggml_psched_wslot(int node_n, int wslots) {
+    if (wslots <= 1) {
+        return 0;
+    }
+    int r = node_n % wslots;
+    return r < 0 ? r + wslots : r;
+}
+
+// Does this op touch the shared cplan work buffer or the threadpool chunk counter?
+// Derived by reading every `params->wdata` and `current_chunk` use in the CPU backend.
+// Unknown ops answer true, which is the safe answer.
+static bool ggml_psched_wbuf(const struct ggml_tensor * n) {
+    switch (n->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+            // add_q_f32 / add1_q_f32 stage a row through wdata when the destination is
+            // quantised; the f32 path does not touch it.
+            return !(n->type == GGML_TYPE_F32 &&
+                     (n->src[0] == NULL || n->src[0]->type == GGML_TYPE_F32) &&
+                     (n->src[1] == NULL || n->src[1]->type == GGML_TYPE_F32));
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_GLU:
+        case GGML_OP_GET_ROWS:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_CLAMP:
+        case GGML_OP_SCALE:
+            return false;
+        default:
+            return true;
+    }
+}
+
+// Is this op's whole effect described by its dst and src byte spans?
+static bool ggml_psched_analysable(const struct ggml_tensor * n) {
+    switch (n->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+        case GGML_OP_RMS_NORM:
+        case GGML_OP_GLU:
+        case GGML_OP_GET_ROWS:
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_CLAMP:
+        case GGML_OP_SCALE:
+        case GGML_OP_ROPE:
+        case GGML_OP_SET_ROWS:
+        case GGML_OP_SOFT_MAX:
+        case GGML_OP_ARGSORT:
+        case GGML_OP_MUL_MAT:
+        case GGML_OP_MUL_MAT_ID:
+        case GGML_OP_FLASH_ATTN_EXT:
+        case GGML_OP_CONT:
+        case GGML_OP_CPY:
+        case GGML_OP_DUP:
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Ops that partition their destination rows with the ceil-div contiguous block split
+// (get_thread_range). Row r therefore belongs to the same thread in any two of them
+// that have the same row count. Deliberately the SAME set barrier_run admits: ADD,
+// SUB, MUL and DIV never fuse, and their row reference is src[0], whose shape the op
+// asserts equal to dst's.
+static bool ggml_psched_rowsplit(const struct ggml_tensor * n, int nth) {
+    // job 131: a column-split elementwise op (fewer rows than threads) does not own rows
+    if (ggml_cpu_ew_colsplit() && n->src[0] != NULL && ggml_nrows(n->src[0]) < nth) {
+        return false;
+    }
+    switch (n->op) {
+        case GGML_OP_ADD:
+        case GGML_OP_SUB:
+        case GGML_OP_MUL:
+        case GGML_OP_DIV:
+            return n->type == GGML_TYPE_F32 && ggml_is_contiguous(n) && n->src[0] != NULL;
+        default:
+            return false;
+    }
+}
+
+struct ggml_psched_slot {
+    const struct ggml_tensor * dst;
+    const struct ggml_tensor * src[GGML_MAX_SRC];
+    int   nsrc;
+    bool  wbuf;
+    int   wslot;  // mm-invoke: which work-buffer region this node stages through
+    bool  rows;
+    int64_t nr;
+};
+
+// Two tensors are the same bytes laid out the same way.
+static bool ggml_psched_exact_alias(const struct ggml_tensor * a, const struct ggml_tensor * b) {
+    return a == b || (a->data != NULL && a->data == b->data && ggml_tail_same_layout(a, b));
+}
+
+// Why a slot could not be made independent of its predecessor. Diagnostic only.
+enum ggml_psched_why { PSCHED_WHY_NONE = 0, PSCHED_WHY_WBUF, PSCHED_WHY_RAW, PSCHED_WHY_WAR, PSCHED_WHY_WAW, PSCHED_WHY_OPAQUE };
+static const char * ggml_psched_why_name(int w) {
+    switch (w) {
+        case PSCHED_WHY_WBUF:   return "wbuf";
+        case PSCHED_WHY_RAW:    return "raw";
+        case PSCHED_WHY_WAR:    return "war";
+        case PSCHED_WHY_WAW:    return "waw";
+        case PSCHED_WHY_OPAQUE: return "opaque";
+        default:                return "-";
+    }
+}
+
+// May slot s start without waiting for every thread to finish slot j (j < s)?
+static bool ggml_psched_indep_why(const struct ggml_psched_slot * sl, int j, int s, int * why) {
+    const struct ggml_psched_slot * pj = &sl[j];
+    const struct ggml_psched_slot * ps = &sl[s];
+
+    // WBUF: the work buffer and the chunk counter.
+    //
+    // With one shared region (the upstream cplan, GGML_CPU_WBUF_SLOTS=1) any two work-buffer
+    // users collide and this is an unconditional refusal. With regions the collision is only
+    // between nodes given the SAME region: different regions are different bytes and, since
+    // mm-invoke change 4, different chunk counters. Everything else about the rule is
+    // unchanged, including that an op the planner does not understand answers wbuf = true.
+    if (pj->wbuf && ps->wbuf && pj->wslot == ps->wslot) {
+        *why = PSCHED_WHY_WBUF;
+        return false;
+    }
+
+    // Row-aligned: same row count, same destination layout, both contiguous f32 and
+    // both split by the ceil-div block. Then row r is the same thread in both.
+    const bool aligned =
+        pj->rows && ps->rows &&
+        pj->nr == ps->nr &&
+        ggml_tail_same_layout(pj->dst, ps->dst);
+
+    // RAW: every source of s is disjoint from j's destination, or is that destination
+    // read row-aligned.
+    for (int i = 0; i < ps->nsrc; i++) {
+        const struct ggml_tensor * sc = ps->src[i];
+        if (ggml_psched_exact_alias(sc, pj->dst)) {
+            if (!aligned || !ggml_tail_same_layout(sc, ps->dst)) {
+                *why = PSCHED_WHY_RAW;
+                return false;
+            }
+            continue;
+        }
+        if (!ggml_tail_disjoint(sc, pj->dst)) {
+            *why = PSCHED_WHY_RAW;
+            return false;
+        }
+    }
+
+    // WAR: s's destination is disjoint from every source j reads, or is an exact
+    // row-aligned alias of it.
+    for (int i = 0; i < pj->nsrc; i++) {
+        const struct ggml_tensor * sc = pj->src[i];
+        if (ggml_psched_exact_alias(sc, ps->dst)) {
+            if (!aligned || !ggml_tail_same_layout(sc, pj->dst)) {
+                *why = PSCHED_WHY_WAR;
+                return false;
+            }
+            continue;
+        }
+        if (!ggml_tail_disjoint(sc, ps->dst)) {
+            *why = PSCHED_WHY_WAR;
+            return false;
+        }
+    }
+
+    // WAW: the two destinations are disjoint or an exact row-aligned alias.
+    if (ggml_psched_exact_alias(ps->dst, pj->dst)) {
+        if (!aligned) {
+            *why = PSCHED_WHY_WAW;
+            return false;
+        }
+    } else if (!ggml_tail_disjoint(ps->dst, pj->dst)) {
+        *why = PSCHED_WHY_WAW;
+        return false;
+    }
+
+    *why = PSCHED_WHY_NONE;
+    return true;
+}
+
+static void ggml_psched_add_src(struct ggml_psched_slot * p, const struct ggml_tensor * t) {
+    if (t == NULL || p->nsrc >= GGML_MAX_SRC) {
+        return;
+    }
+    p->src[p->nsrc++] = t;
+}
+
+// Build the stage that starts at graph node `node_n`. `gseq0` is the global progress
+// value of its first slot. A pure function of the graph, so every thread computes the
+// same stage without communicating.
+static void ggml_psched_plan(
+        const struct ggml_cgraph * cgraph,
+        const struct ggml_cplan  * cplan,
+        int node_n,
+        int gseq0,
+        struct ggml_psched_stage * st) {
+
+    struct ggml_psched_slot sl[GGML_PSCHED_MAX_SLOTS];
+
+    st->n = 0;
+
+    int g = node_n;
+    while (g < cgraph->n_nodes && st->n < GGML_PSCHED_MAX_SLOTS) {
+        struct ggml_tensor * node = cgraph->nodes[g];
+
+        if (!ggml_tail_node_live(node)) {
+            g++;
+            continue;
+        }
+
+        const int s = st->n;
+        const int nf = ggml_cpu_fuse_len(cgraph, cplan, g);
+
+        struct ggml_psched_slot * p = &sl[s];
+        p->nsrc  = 0;
+        p->rows  = false;
+        p->nr    = 0;
+        p->wslot = ggml_psched_wslot(g, (cplan->work_region > 0 && cplan->work_slots > 1) ? cplan->work_slots : 1);
+
+        if (nf > 0 && (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_ADD || node->op == GGML_OP_GLU)) {
+            // job 129 matmul group: several destinations. Not analysed: a full wait before it,
+            // and everything after it waits for it, exactly the barrier behaviour.
+            p->dst  = NULL;
+            p->wbuf = node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_GLU;
+        } else if (nf > 0) {
+            // RMS_NORM + MUL: the tensor actually written is the MUL's destination and
+            // the weight read is the MUL's source. Neither appears in the RMS_NORM node.
+            struct ggml_tensor * mul = cgraph->nodes[g + 1];
+            p->dst  = mul;
+            p->wbuf = ggml_psched_wbuf(node) || ggml_psched_wbuf(mul);
+            ggml_psched_add_src(p, node->src[0]);
+            ggml_psched_add_src(p, node->src[1]);
+            ggml_psched_add_src(p, mul->src[0] == node ? mul->src[1] : mul->src[0]);
+            if (!ggml_psched_analysable(node) || !ggml_psched_analysable(mul)) {
+                p->dst = NULL;
+            }
+        } else {
+            p->dst  = node;
+            p->wbuf = ggml_psched_wbuf(node);
+            for (int i = 0; i < GGML_MAX_SRC; i++) {
+                ggml_psched_add_src(p, node->src[i]);
+            }
+            if (!ggml_psched_analysable(node)) {
+                p->dst = NULL;
+            }
+            if (ggml_psched_rowsplit(node, cplan->n_threads)) {
+                p->rows = true;
+                p->nr   = ggml_nrows(node->src[0]);
+            }
+        }
+
+        st->gnode[s] = g;
+        st->fuse [s] = nf;
+
+        st->why[s] = PSCHED_WHY_NONE;
+
+        if (s == 0) {
+            // Stage entry drains everything before it, so the planner never has to
+            // reason across a stage boundary.
+            st->wait[s] = gseq0;
+        } else if (p->dst == NULL) {
+            // Not analysed: behave exactly like the barrier.
+            st->wait[s] = gseq0 + s;
+            st->why [s] = PSCHED_WHY_OPAQUE;
+        } else {
+            // Scan back and stop at the first slot this one is not independent of.
+            // Everything earlier is subsumed because prog is monotone per thread.
+            int w = 0;
+            for (int j = s - 1; j >= 0; j--) {
+                int why = PSCHED_WHY_OPAQUE;
+                if (sl[j].dst == NULL || !ggml_psched_indep_why(sl, j, s, &why)) {
+                    w = gseq0 + j + 1;
+                    st->why[s] = why;
+                    break;
+                }
+            }
+            st->wait[s] = w;
+        }
+
+        GGML_ASSERT(st->wait[s] <= gseq0 + s); // a slot never waits for itself
+
+        st->n++;
+        g += 1 + nf;
+    }
+
+    GGML_ASSERT(st->n > 0);
+}
+
+// GGML_PSCHED_STATS=1 accounts the plan, not the time: how many slots a graph has and
+// how many of them still take a wait that is the full barrier the loop would have taken
+// anyway. Thread 0 only, so it costs nothing on the other threads and nothing at all
+// when the variable is unset.
+static int      ggml_psched_f_stats = -1;
+static uint64_t ggml_psched_n_graph = 0;
+static uint64_t ggml_psched_n_slot  = 0;
+static uint64_t ggml_psched_n_full  = 0;  // wait == the immediately preceding slot
+static uint64_t ggml_psched_n_free  = 0;  // no wait at all
+static uint64_t ggml_psched_n_skip  = 0;  // waits for something earlier than the previous slot
+
+static void ggml_psched_stats_dump(void) {
+    fprintf(stderr,
+            "psched: graphs=%llu slots=%llu full=%llu skip=%llu free=%llu  (%.1f%% of slots keep a full barrier)\n",
+            (unsigned long long) ggml_psched_n_graph,
+            (unsigned long long) ggml_psched_n_slot,
+            (unsigned long long) ggml_psched_n_full,
+            (unsigned long long) ggml_psched_n_skip,
+            (unsigned long long) ggml_psched_n_free,
+            ggml_psched_n_slot ? 100.0*(double)ggml_psched_n_full/(double)ggml_psched_n_slot : 0.0);
+}
+
+// GGML_PSCHED_DUMP=<n>: print the plan of the first n slots of the first graph.
+static int ggml_psched_f_dump = -1;
+static void ggml_psched_dump(const struct ggml_cgraph * cgraph, const struct ggml_psched_stage * st, int gseq0) {
+    if (ggml_psched_f_dump < 0) {
+        const char * e = getenv("GGML_PSCHED_DUMP");
+        ggml_psched_f_dump = e ? atoi(e) : 0;
+    }
+    for (int s = 0; s < st->n && ggml_psched_f_dump > 0; s++, ggml_psched_f_dump--) {
+        const struct ggml_tensor * n = cgraph->nodes[st->gnode[s]];
+        fprintf(stderr, "psched %4d %-16s %-24s wait=%-6d %s%s\n",
+                gseq0 + s, ggml_op_name(n->op), n->name, st->wait[s],
+                st->wait[s] == gseq0 + s ? "FULL " : (st->wait[s] == 0 ? "FREE " : "SKIP "),
+                ggml_psched_why_name(st->why[s]));
+    }
+}
+
+static void ggml_psched_stats(const struct ggml_psched_stage * st, int gseq0) {
+    if (ggml_psched_f_stats < 0) {
+        const char * e = getenv("GGML_PSCHED_STATS");
+        ggml_psched_f_stats = (e != NULL && atoi(e) == 1) ? 1 : 0;
+        if (ggml_psched_f_stats) {
+            atexit(ggml_psched_stats_dump);
+        }
+    }
+    if (!ggml_psched_f_stats) {
+        return;
+    }
+    for (int s = 0; s < st->n; s++) {
+        ggml_psched_n_slot++;
+        if (st->wait[s] == gseq0 + s) {
+            ggml_psched_n_full++;
+        } else if (st->wait[s] == 0) {
+            ggml_psched_n_free++;
+        } else {
+            ggml_psched_n_skip++;
+        }
+    }
+}
+
+static inline void ggml_psched_publish(struct ggml_threadpool * tp, int ith, int v) {
+    atomic_store_explicit(&tp->psched_prog[ith].v, v, memory_order_release);
+}
+
+static inline void ggml_psched_wait(struct ggml_threadpool * tp, int w, int nth) {
+    if (w <= 0) {
+        return;
+    }
+    for (int u = 0; u < nth; u++) {
+        while (atomic_load_explicit(&tp->psched_prog[u].v, memory_order_acquire) < w) {
+            ggml_thread_cpu_relax();
+        }
+    }
+}
+
+#ifdef GGML_OUTSIDE_TRACE
+// role of a node: its name less a trailing "-<layer>"
+static void ggml_ot_role(const struct ggml_tensor * t, char * out, size_t n) {
+    snprintf(out, n, "%s", t->name);
+    char * d = strrchr(out, '-');
+    if (d && d[1] >= '0' && d[1] <= '9') { *d = 0; }
+    if (out[0] == 0 || strncmp(out, "node_", 5) == 0 || strchr(out, ' ') != NULL) { snprintf(out, n, "(%s)", ggml_op_desc(t)); }
+}
+struct ot_agg { char role[64]; char op[24]; char type[16]; int count; double comp, compmax, wall, ibar, waiton, ibarmax, macs, bytes, pre; char cls[24]; };
+// job 130: work from the shapes. Multiply-accumulates, and the bytes of weights (matmuls) or of the
+// K and V views (attention). Upper bounds where the op skips work it cannot see from shapes (masked
+// attention positions; experts no row picked).
+static void ggml_ot_work(const struct ggml_tensor * n, double * macs, double * bytes, const char ** type) {
+    *macs = 0; *bytes = 0; *type = "-";
+    if (n->op == GGML_OP_MUL_MAT) {
+        const struct ggml_tensor * a = n->src[0], * b = n->src[1];
+        *macs  = (double) a->ne[0] * (double) a->ne[1] * (double) b->ne[1] * (double) b->ne[2] * (double) b->ne[3];
+        *bytes = (double) ggml_nbytes(a);
+        *type  = ggml_type_name(a->type);
+    } else if (n->op == GGML_OP_MUL_MAT_ID) {
+        const struct ggml_tensor * a = n->src[0], * ids = n->src[2];
+        const double used = (double) ids->ne[0] * (double) ids->ne[1];
+        *macs  = (double) a->ne[0] * (double) a->ne[1] * used;
+        const double per_expert = (double) ggml_nbytes(a) / (double) a->ne[2];
+        *bytes = per_expert * (used < (double) a->ne[2] ? used : (double) a->ne[2]);
+        *type  = ggml_type_name(a->type);
+    } else if (n->op == GGML_OP_FLASH_ATTN_EXT) {
+        const struct ggml_tensor * q = n->src[0], * k = n->src[1], * v = n->src[2];
+        *macs  = (double) (k->ne[0] + v->ne[0]) * (double) k->ne[1] * (double) q->ne[1] * (double) q->ne[2] * (double) q->ne[3];
+        *bytes = (double) ggml_nbytes(k) + (double) ggml_nbytes(v);
+        *type  = ggml_type_name(k->type);
+    }
+}
+static void ggml_ot_open(void) {
+    if (!ot_file_init) {
+        ot_file_init = 1;
+        const char * f = getenv("GGML_OUTSIDE_TRACE_FILE");
+        ot_file = f ? fopen(f, "a") : NULL;
+    }
+}
+// job 130: a caller (chainbench) marks where one cell ends and the next begins
+static int ot_in_mark;   // job 227: inside a caller's mark (between "M <text>" and "M ... end")
+void ggml_ot_mark(const char * text) {
+    ggml_ot_open();
+    const size_t tl = strlen(text);
+    ot_in_mark = !(tl >= 4 && strcmp(text + tl - 4, " end") == 0);
+    if (ot_file) { fprintf(ot_file, "M %s\n", text); fflush(ot_file); }
+}
+static void ggml_ot_dump(const struct ggml_cgraph * cgraph, int nth, uint64_t tend) {
+    static int f_written = 0;
+    ggml_ot_open();
+    if (!ot_file) { return; }
+    if (!f_written) { f_written = 1; fprintf(ot_file, "F freq=%llu nth=%d\n", (unsigned long long) ggml_ot_freq(), nth); }
+    static struct ot_agg ag[256];
+    int ot_overflow = 0;
+    int na = 0;
+    int64_t ntok = -1;
+    int prev = -1;
+    uint64_t tmin1 = UINT64_MAX;
+    double tailsum = 0;
+    for (int n = 0; n < cgraph->n_nodes; n++) {
+        const struct ggml_tensor * node = cgraph->nodes[n];
+        if (ot_rec[0][n].t1 == 0) { continue; }
+        if (ntok < 0 && node->op == GGML_OP_MUL_MAT) { ntok = node->src[1]->ne[1]; }
+        char role[64]; ggml_ot_role(node, role, sizeof role);
+        int a = 0;
+        for (; a < na; a++) { if (strcmp(ag[a].role, role) == 0 && strcmp(ag[a].op, ggml_op_desc(node)) == 0) { break; } }
+        if (a == na) {
+            if (na == 256) { a = 255; ot_overflow = 1; } else {
+                na++; memset(&ag[a], 0, sizeof ag[a]);
+                snprintf(ag[a].role, sizeof ag[a].role, "%s", role);
+                snprintf(ag[a].op, sizeof ag[a].op, "%s", ggml_op_desc(node));
+            }
+        }
+        uint64_t mn = UINT64_MAX, mx = 0; double cmax = 0, bmax = 0;
+        for (int t = 0; t < nth; t++) {
+            const ot_rec_t * r = &ot_rec[t][n];
+            ag[a].comp += (double) r->comp; ag[a].ibar += (double) r->ibar; ag[a].pre += (double) r->pre;
+            if ((double) (r->comp + r->ibar) > cmax) { cmax = (double) (r->comp + r->ibar); }
+            if ((double) r->ibar > bmax) { bmax = (double) r->ibar; }
+            if (r->t1 < mn) { mn = r->t1; }
+            if (r->t2 > mx) { mx = r->t2; }
+        }
+        if (mn < tmin1) { tmin1 = mn; }
+        {
+            // work of every node the slot consumed (a fused slot runs several graph nodes); the slot is
+            // classed by its member with the most work, or by a norm member if none has work
+            double best = -1; const char * bop = ggml_op_desc(node); int has_norm = 0;
+            for (int j = n; j < cgraph->n_nodes && (j == n || ot_rec[0][j].t1 == 0); j++) {
+                const struct ggml_tensor * mj = cgraph->nodes[j];
+                if (ggml_op_is_empty(mj->op) || (mj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) { continue; }
+                double wm, wb; const char * ty; ggml_ot_work(mj, &wm, &wb, &ty);
+                ag[a].macs += wm; ag[a].bytes += wb;
+                if (wm > 0 && ag[a].type[0] == 0) { snprintf(ag[a].type, sizeof ag[a].type, "%s", ty); }
+                if (wm > best && wm > 0) { best = wm; bop = ggml_op_desc(mj); }
+                if (mj->op == GGML_OP_RMS_NORM || mj->op == GGML_OP_NORM) { has_norm = 1; }
+            }
+            if (best <= 0 && has_norm) { bop = "RMS_NORM"; }
+            snprintf(ag[a].cls, sizeof ag[a].cls, "%s", bop);
+        }
+        ag[a].count++; ag[a].compmax += cmax; ag[a].wall += (double) (mx - mn); ag[a].ibarmax += bmax;
+        // the wait before THIS node is attributed to the previous computed node
+        if (prev >= 0) {
+            for (int t = 0; t < nth; t++) { ag[prev].waiton += (double) ot_rec[t][n].wait; }
+        }
+        prev = a;
+    }
+    // tail: every thread waits from its last node's end to the end of the graph
+    for (int t = 0; t < nth; t++) {
+        uint64_t last = 0;
+        for (int n = cgraph->n_nodes - 1; n >= 0; n--) { if (ot_rec[t][n].t2) { last = ot_rec[t][n].t2; break; } }
+        if (last && tend > last) { tailsum += (double) (tend - last); }
+    }
+    if (prev >= 0) { ag[prev].waiton += tailsum; }
+    uint64_t emax = 0;
+    for (int t = 0; t < nth; t++) { if (ot_enter[t] > emax) { emax = ot_enter[t]; } }
+    fprintf(ot_file, "G seq=%llu nodes=%d ntok=%lld overflow=%d wall=%llu gap=%llu enter=%llu first=%llu\n",
+            (unsigned long long) ot_g_seq, cgraph->n_nodes, (long long) ntok, ot_overflow,
+            (unsigned long long) (tend - ot_g_begin),
+            (unsigned long long) (ot_g_prev_end ? ot_g_begin - ot_g_prev_end : 0),
+            (unsigned long long) (emax - ot_g_begin),
+            (unsigned long long) (tmin1 == UINT64_MAX ? 0 : tmin1 - ot_g_begin));
+    // job 227 (trace builds only): GGML_OT_NODES=1 writes, for graphs inside a caller's mark, one line per computed slot:
+    // "N node op role | t1min t2max t1_0 t2_0 comp ibar compmax" (ticks; times relative to the graph start; t1_0 and t2_0 are
+    // thread 0's; comp and ibar summed over threads). The frontier max(t2max) over slots partitions the graph wall by slot
+    // without the overlap of slot walls, which is what the fixed-cost attribution needs.
+    {
+        static int nd = -1;
+        if (nd < 0) { const char * e = getenv("GGML_OT_NODES"); nd = (e && e[0] == '1') ? 1 : 0; }
+        if (nd && ot_in_mark) {
+            for (int n = 0; n < cgraph->n_nodes; n++) {
+                if (ot_rec[0][n].t1 == 0) { continue; }
+                char role[64]; ggml_ot_role(cgraph->nodes[n], role, sizeof role);
+                uint64_t mn = UINT64_MAX, mx = 0, cs = 0, bs = 0, cm = 0;
+                for (int t = 0; t < nth; t++) {
+                    const ot_rec_t * r = &ot_rec[t][n];
+                    if (r->t1 && r->t1 < mn) { mn = r->t1; }
+                    if (r->t2 > mx) { mx = r->t2; }
+                    cs += r->comp; bs += r->ibar; if (r->comp > cm) { cm = r->comp; }
+                }
+                fprintf(ot_file, "N %d %s %s | %lld %lld %lld %lld %llu %llu %llu\n", n, ggml_op_desc(cgraph->nodes[n]), role,
+                        (long long) (mn - ot_g_begin), (long long) (mx - ot_g_begin),
+                        (long long) (ot_rec[0][n].t1 - ot_g_begin), (long long) (ot_rec[0][n].t2 - ot_g_begin),
+                        (unsigned long long) cs, (unsigned long long) bs, (unsigned long long) cm);
+            }
+        }
+    }
+    // job 134 (trace builds only): GGML_OT_PERTHREAD=1 also writes one line per computed node with every
+    // thread's compute, own-barrier time, start and end relative to the graph start, and its wait before
+    // the node: "T node op role | comp ibar t1 t2 wait (x nth)"
+    {
+        static int pt = -1;
+        if (pt < 0) { const char * e = getenv("GGML_OT_PERTHREAD"); pt = (e && e[0] == '1') ? 1 : 0; }
+        if (pt) {
+            for (int n = 0; n < cgraph->n_nodes; n++) {
+                if (ot_rec[0][n].t1 == 0) { continue; }
+                char role[64]; ggml_ot_role(cgraph->nodes[n], role, sizeof role);
+                fprintf(ot_file, "T %d %s %s |", n, ggml_op_desc(cgraph->nodes[n]), role);
+                for (int t = 0; t < nth; t++) {
+                    const ot_rec_t * r = &ot_rec[t][n];
+                    fprintf(ot_file, " %llu %llu %lld %lld %llu", (unsigned long long) r->comp, (unsigned long long) r->ibar,
+                            (long long) (r->t1 - ot_g_begin), (long long) (r->t2 - ot_g_begin), (unsigned long long) r->wait);
+                }
+                fputc('\n', ot_file);
+            }
+        }
+    }
+    for (int a = 0; a < na; a++) {
+        fprintf(ot_file, "R %s %s %d %.0f %.0f %.0f %.0f %.0f %.0f\n", ag[a].role, ag[a].op, ag[a].count,
+                ag[a].comp, ag[a].compmax, ag[a].wall, ag[a].ibar, ag[a].ibarmax, ag[a].waiton);
+        fprintf(ot_file, "W %s %s %s %.0f %.0f %.0f %s\n", ag[a].role, ag[a].op, ag[a].type[0] ? ag[a].type : "-", ag[a].macs, ag[a].bytes, ag[a].pre, ag[a].cls);
+    }
+}
+#endif
+
+
+// ---------------------------------------------------------------------------
+// Job 138f: barrier-light small-node runs (GGML_CPU_SMALL_RUN=on|off|trace, default off).
+//
+// At one user a decode graph is mostly small nodes (DeepSeek-V4: 4117 of 4972 computed nodes per
+// token), and every node ends with a pool-wide barrier whose cost grows with the thread count
+// (about 2.3 us at 48 threads on Graviton4, section 19 of the frontier-formats findings). A run is
+// a sequence of consecutive live nodes whose op is on the allow-list below and whose output (for
+// SET_ROWS: the rows written) is at most GGML_CPU_SMALL_RUN_BYTES (default 32768). Thread 0 computes
+// the run's nodes in graph order with a single-thread copy of the params (ith 0, nth 1), the stock
+// forward of each node; the other threads skip them; everyone meets at ONE barrier after the run.
+//
+// Bit-identical by construction: every allow-listed op is row-local (each output row is computed
+// by one thread from its inputs in a fixed order, whichever thread and whatever nth), none has an
+// internal barrier, and thread 0 executing the nodes in graph order is the single-thread execution
+// of the same nodes, so no ordering hazard exists inside a run. The barrier before the run (after
+// the previous node) and the one after it are the ones the stock loop takes there.
+//
+// A run never includes a node that heads a fused slot (ggml_cpu_fuse_len > 0: MUL_MAT groups,
+// GLU + MUL_MAT, ADD + RMS_NORM + MUL, RMS_NORM + MUL), so fusions keep running as fused slots, and
+// a run never starts inside a moe-tail barrier-elision run. Off under persistent-sched, with an
+// abort callback, and at one thread. A run needs at least two nodes (one node saves nothing).
+// job 139c: GGML_CPU_SMALL_RUN_EXT=on adds ops read in ops.cpp to be row-local (output rows partitioned by ith/nth,
+// each row computed alone, per-thread scratch at wdata + ith, no internal barrier): the DeepSeek-V4 hyper-connection
+// ops, the lightning indexer and TOP_K. It also sizes SET_ROWS by the rows it writes (src[1]), not by the whole
+// destination cache (src[0]), which kept every KV write out of runs.
+static bool ggml_small_run_op_ext(const struct ggml_tensor * n) {
+    switch (n->op) {
+        case GGML_OP_DSV4_HC_PRE: case GGML_OP_DSV4_HC_POST: case GGML_OP_DSV4_HC_COMB:
+        case GGML_OP_LIGHTNING_INDEXER: case GGML_OP_TOP_K:
+            return true;
+        default:
+            return false;
+    }
+}
+static bool ggml_small_run_op(const struct ggml_tensor * n) {
+    switch (n->op) {
+        case GGML_OP_ADD: case GGML_OP_SUB: case GGML_OP_MUL: case GGML_OP_DIV:
+        case GGML_OP_SCALE: case GGML_OP_SQR: case GGML_OP_SQRT: case GGML_OP_CLAMP: case GGML_OP_FILL:
+        case GGML_OP_UNARY: case GGML_OP_GLU:
+        case GGML_OP_GET_ROWS: case GGML_OP_SET_ROWS: case GGML_OP_CPY: case GGML_OP_CONT: case GGML_OP_DUP:
+        case GGML_OP_CONCAT: case GGML_OP_REPEAT:
+        case GGML_OP_RMS_NORM: case GGML_OP_NORM: case GGML_OP_ROPE:
+        case GGML_OP_SUM_ROWS: case GGML_OP_ARGSORT: case GGML_OP_SOFT_MAX:
+            return true;
+        default:
+            return false;
+    }
+}
+
+struct ggml_small_run_cfg { int mode; size_t bytes; int maxn; int minth; int ext; int fused; int team; const char * plan; };   // mode: 0 off, 1 on, 2 trace
+static struct ggml_small_run_cfg ggml_small_run_read(void) {
+    struct ggml_small_run_cfg c = { 0, 32768, 64, 40, 0, 0, 1, NULL };
+    const char * e = getenv("GGML_CPU_SMALL_RUN");
+    if (e) { c.mode = strcmp(e, "trace") == 0 ? 2 : strcmp(e, "on") == 0 ? 1 : 0; }
+    const char * b = getenv("GGML_CPU_SMALL_RUN_BYTES"); if (b) { long v = atol(b); c.bytes = v < 0 ? 0 : (size_t) v; }
+    const char * m = getenv("GGML_CPU_SMALL_RUN_MAX");   if (m) { int v = atoi(m); c.maxn = v < 2 ? 2 : v; }
+    // job 138h: runs only at or above this many threads (default 40). Session 5 (DSV4 on Graviton4): +4.1 percent
+    // at 48 threads, +6.7 at 64, neutral at 24 and 32, and about 1.00 at 10 on the Spark.
+    const char * t = getenv("GGML_CPU_SMALL_RUN_MIN_THREADS"); if (t) { int v = atoi(t); c.minth = v < 2 ? 2 : v; }
+    // job 139c, each default off (so comb10 is unchanged): EXT (the allow-list above), FUSED (ADD + RMS_NORM + MUL and
+    // RMS_NORM + MUL fused slots join runs), TEAM=K (the first K threads compute a run, rows split, team barrier),
+    // PLAN=<file> (thread 0 writes each graph's run plan and the reason every non-run node was left out)
+    const char * x = getenv("GGML_CPU_SMALL_RUN_EXT");   if (x) { c.ext   = strcmp(x, "on") == 0; }
+    const char * f = getenv("GGML_CPU_SMALL_RUN_FUSED"); if (f) { c.fused = strcmp(f, "on") == 0; }
+    const char * k = getenv("GGML_CPU_SMALL_RUN_TEAM");  if (k) { int v = atoi(k); c.team = v < 1 ? 1 : (v > 16 ? 16 : v); }
+    c.plan = getenv("GGML_CPU_SMALL_RUN_PLAN");
+    return c;
+}
+bool ggml_small_run_enabled(void) { return ggml_small_run_read().mode != 0; }
+
+static atomic_llong ggml_small_run_n_runs, ggml_small_run_n_nodes, ggml_small_run_n_graphs;
+static atomic_int   ggml_small_run_report_set;
+static void ggml_small_run_report(void) {
+    fprintf(stderr, "SMALL_RUN trace: graphs %lld runs %lld nodes-in-runs %lld (barriers saved %lld)\n",
+            (long long) atomic_load(&ggml_small_run_n_graphs), (long long) atomic_load(&ggml_small_run_n_runs),
+            (long long) atomic_load(&ggml_small_run_n_nodes),
+            (long long) (atomic_load(&ggml_small_run_n_nodes) - atomic_load(&ggml_small_run_n_runs)));
+}
+
+static size_t ggml_small_run_bytes(const struct ggml_tensor * n, const struct ggml_small_run_cfg * cfg) {
+    if (n->op == GGML_OP_SET_ROWS) { return cfg->ext ? ggml_nbytes(n->src[1]) : ggml_nbytes(n->src[0]); }
+    return ggml_nbytes(n);
+}
+// job 139c: the number of EXTRA graph nodes node i occupies in a run (0 = a plain node; nf > 0 = a fused slot of
+// nf + 1 nodes), or -1 with *why set if node i cannot join a run. why: 1 op, 2 size, 3 fused head (FUSED off or a
+// matmul/GLU slot), 4 a fused slot member too large
+static int ggml_small_run_node_len(const struct ggml_cgraph * cgraph, const struct ggml_cplan * cplan, int i, const struct ggml_small_run_cfg * cfg, int * why) {
+    const struct ggml_tensor * n = cgraph->nodes[i];
+    if (!(ggml_small_run_op(n) || (cfg->ext && ggml_small_run_op_ext(n)))) { *why = 1; return -1; }
+    const int nf = ggml_cpu_fuse_len(cgraph, cplan, i);
+    if (nf > 0) {
+        if (!cfg->fused || !(n->op == GGML_OP_ADD || n->op == GGML_OP_RMS_NORM)) { *why = 3; return -1; }
+        for (int j = i; j <= i + nf; j++) { if (ggml_small_run_bytes(cgraph->nodes[j], cfg) > cfg->bytes) { *why = 4; return -1; } }
+        return nf;
+    }
+    if (ggml_small_run_bytes(n, cfg) > cfg->bytes) { *why = 2; return -1; }
+    return 0;
+}
+static bool ggml_small_run_node_ok(const struct ggml_cgraph * cgraph, const struct ggml_cplan * cplan, int i, const struct ggml_small_run_cfg * cfg) {
+    int why = 0;
+    return ggml_small_run_node_len(cgraph, cplan, i, cfg, &why) >= 0;
+}
+
+// one past the last node of the run starting at node_n (a live node), or node_n if no run starts here
+static int ggml_small_run_end(const struct ggml_cgraph * cgraph, const struct ggml_cplan * cplan, int node_n, const struct ggml_small_run_cfg * cfg) {
+    int why = 0;
+    const int nf0 = ggml_small_run_node_len(cgraph, cplan, node_n, cfg, &why);
+    if (nf0 < 0) { return node_n; }
+    int admitted = 1, run_end = node_n + nf0 + 1;
+    for (int scan = node_n + nf0 + 1; scan < cgraph->n_nodes && admitted < cfg->maxn; ) {
+        const struct ggml_tensor * c = cgraph->nodes[scan];
+        if (ggml_op_is_empty(c->op) || (c->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) { scan++; continue; }   // views and NOPs: stepped over, never admitted
+        const int nf = ggml_small_run_node_len(cgraph, cplan, scan, cfg, &why);
+        if (nf < 0) { break; }
+        admitted++; run_end = scan + nf + 1; scan = run_end;
+    }
+    return admitted >= 2 ? run_end : node_n;
+}
+
+// job 139c: the team barrier (sense-reversing, first K threads of this pool)
+static inline void ggml_small_team_barrier(struct ggml_threadpool * tp, int k) {
+    const int g = atomic_load_explicit(&tp->small_team_gen, memory_order_acquire);
+    if (atomic_fetch_add_explicit(&tp->small_team_cnt, 1, memory_order_acq_rel) == k - 1) {
+        atomic_store_explicit(&tp->small_team_cnt, 0, memory_order_relaxed);
+        atomic_fetch_add_explicit(&tp->small_team_gen, 1, memory_order_release);
+    } else {
+        while (atomic_load_explicit(&tp->small_team_gen, memory_order_acquire) == g) { ggml_thread_cpu_relax(); }
+    }
+}
+
+// job 139c: GGML_CPU_SMALL_RUN_PLAN=<file>: for up to 64 graphs, one line per computed node (index, op, name, bytes,
+// fuse_len, verdict: RUN / SOLO (eligible but no eligible neighbour) / OP / SIZE / FUSEDHEAD / FUSEDSIZE), a G line
+// per graph with the number of computed nodes, runs and nodes in runs
+static void ggml_small_run_plan_dump(const struct ggml_cgraph * cgraph, const struct ggml_cplan * cplan, const struct ggml_small_run_cfg * cfg, int nth) {
+    static atomic_int n_dumped;
+    if (atomic_fetch_add(&n_dumped, 1) >= 64) { return; }
+    FILE * f = fopen(cfg->plan, "a");
+    if (!f) { return; }
+    int n_comp = 0, n_runs = 0, n_in = 0;
+    const char * vname[5] = { "SOLO", "OP", "SIZE", "FUSEDHEAD", "FUSEDSIZE" };
+    for (int i = 0; i < cgraph->n_nodes; ) {
+        const struct ggml_tensor * n = cgraph->nodes[i];
+        if (ggml_op_is_empty(n->op) || (n->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) { i++; continue; }
+        const int e = ggml_small_run_end(cgraph, cplan, i, cfg);
+        if (e > i) {
+            n_runs++;
+            for (int k = i; k < e; k++) {
+                const struct ggml_tensor * c = cgraph->nodes[k];
+                if (ggml_op_is_empty(c->op) || (c->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) { continue; }
+                n_comp++; n_in++;
+                fprintf(f, "N %d %s %s %zu %d RUN\n", k, ggml_op_desc(c), c->name, ggml_small_run_bytes(c, cfg), ggml_cpu_fuse_len(cgraph, cplan, k));
+            }
+            i = e;
+        } else {
+            int why = 0;
+            const int nf = ggml_small_run_node_len(cgraph, cplan, i, cfg, &why);
+            const int fl = ggml_cpu_fuse_len(cgraph, cplan, i);
+            n_comp += 1 + (fl > 0 ? fl : 0);
+            fprintf(f, "N %d %s %s %zu %d %s\n", i, ggml_op_desc(n), n->name, ggml_small_run_bytes(n, cfg), fl, nf >= 0 ? vname[0] : vname[why]);
+            i += 1 + (fl > 0 ? fl : 0);
+        }
+    }
+    fprintf(f, "G nodes %d computed %d runs %d in_runs %d nth %d bytes %zu ext %d fused %d team %d\n", cgraph->n_nodes, n_comp, n_runs, n_in, nth, cfg->bytes, cfg->ext, cfg->fused, cfg->team);
+    fclose(f);
+}
+
+// ---------------- stock graph loop ----------------
+// Stock's fusion pass and graph loop, verbatim from the base (only renamed). With every fork switch
+// off (ggml_cpu_fork_active() false) the pool runs these, so the off path is stock's code.
+static int ggml_cpu_try_fuse_ops_stock(
         const struct ggml_cgraph * cgraph,
         const int node_n,
         const struct ggml_compute_params * params,
@@ -3098,7 +5000,7 @@ static int ggml_cpu_try_fuse_ops(
     return 0;
 }
 
-static thread_ret_t ggml_graph_compute_thread(void * data) {
+static thread_ret_t ggml_graph_compute_thread_stock(void * data) {
     struct ggml_compute_state * state = (struct ggml_compute_state *) data;
     struct ggml_threadpool    * tp    = state->threadpool;
 
@@ -3118,6 +5020,11 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         /*.wdata      =*/ cplan->work_data,
         /*.threadpool =*/ tp,
         /*.use_ref    =*/ cplan->use_ref,
+        // fork fields of ggml_compute_params, zero as stock never sets them
+        /*.wslot      =*/ 0,
+        /*.mm_weight_bytes =*/ 0,
+        /*.spec_verify      =*/ false,
+        /*.decode_kv_chunks =*/ 0,
     };
 
 #ifdef GGML_USE_OPENMP
@@ -3140,7 +5047,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
         // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
         // Try fused ops, fall back to normal compute
-        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+        const int n_fused = ggml_cpu_try_fuse_ops_stock(cgraph, node_n, &params, cplan);
         if (n_fused > 0) {
             node_n += n_fused;
         } else {
@@ -3165,6 +5072,383 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 #endif
 
     ggml_barrier(state->threadpool);
+
+#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+    ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
+#endif
+
+    return 0;
+}
+
+static thread_ret_t ggml_graph_compute_thread(void * data) {
+    if (!ggml_cpu_fork_active()) {
+        return ggml_graph_compute_thread_stock(data);
+    }
+    struct ggml_compute_state * state = (struct ggml_compute_state *) data;
+    struct ggml_threadpool    * tp    = state->threadpool;
+    ggml_bar_ith = state->ith;   // job 141: the tree barrier needs the caller's index
+
+    const struct ggml_cgraph * cgraph = tp->cgraph;
+    const struct ggml_cplan  * cplan  = tp->cplan;
+
+#ifdef GGML_USE_CPU_RISCV64_SPACEMIT
+    ggml_backend_cpu_riscv64_spacemit_set_numa_thread_affinity(state->ith);
+#else
+    set_numa_thread_affinity(state->ith);
+#endif
+
+    struct ggml_compute_params params = {
+        /*.ith        =*/ state->ith,
+        /*.nth        =*/ atomic_load_explicit(&tp->n_graph, memory_order_relaxed) & GGML_THREADPOOL_N_THREADS_MASK,
+        /*.wsize      =*/ cplan->work_size,
+        /*.wdata      =*/ cplan->work_data,
+        /*.threadpool =*/ tp,
+        /*.use_ref    =*/ cplan->use_ref,
+        /*.wslot      =*/ 0,
+        /*.mm_weight_bytes =*/ cplan->mm_weight_bytes,
+        /*.spec_verify      =*/ cplan->spec_verify,
+        /*.decode_kv_chunks =*/ cplan->decode_kv_chunks,
+    };
+
+    // mm-invoke: work-buffer regions. A node's region is a pure function of its index, so
+    // every thread hands the same node the same bytes without communicating, and the
+    // schedule planner derives the same mapping (ggml_psched_wslot).
+    const int    wslots  = (cplan->work_region > 0 && cplan->work_slots > 1) ? cplan->work_slots : 1;
+    const size_t wregion = cplan->work_region;
+
+#ifdef GGML_USE_OPENMP
+    GGML_PRINT_DEBUG("thread #%d compute-start cplan %p\n", state->ith, (const void *)cplan);
+#else
+    GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+#endif
+
+    // persistent-sched: per-node dependency tracking in place of the pool-wide barrier.
+    // Off at one thread (where every barrier is already a no-op) and off when an abort
+    // callback is installed, because abort is polled per node by thread 0 alone and a
+    // dependency schedule lets threads sit on different nodes. Supersedes barrier_run.
+    const bool psched = ggml_psched_enabled() && cplan->abort_callback == NULL && params.nth > 1;
+
+    // moe-tail: barrier elision run. Pure function of the graph and nth, so every
+    // thread computes the same boundaries. Off when an abort callback is installed.
+    const bool tail_runs = !psched && ggml_tail_barrier_run() && cplan->abort_callback == NULL;
+    int tail_run_end = -1;
+
+    // job 138f: barrier-light small-node runs (see ggml_small_run_end)
+    struct ggml_small_run_cfg srcfg = ggml_small_run_read();
+    // job 227 round 2 (GGML_CPU_J227_RUN_VERIFY = a comma list of bytes=N, ext, fused, or off; read per graph; default
+    // "bytes=131072,fused" since session 59c (EXT is harmful: it puts the lightning indexer on the team)): in a
+    // marked speculative verify compute only, the small-run limits are raised: the output byte limit to N (a verify's row-local
+    // ops on [4096, w] or [16384, w] F32 outputs exceed the 32 KB limit from w = 2 or 3, so they leave the runs and each pays a
+    // synchronisation across the whole pool), the EXT allow-list (hyper-connection ops, the lightning indexer, TOP_K) and FUSED
+    // slots (ADD + RMS_NORM + MUL, RMS_NORM + MUL) join runs. Hypothesis: most of the 3.6 to 4.3 ms of fixed multi-row cost left in
+    // small ops (session 59's nd59) is that synchronisation. Exact: runs compute their nodes in graph order on the team with each
+    // row by one thread (job 138f / 139c's argument; EXT and FUSED were gated for runs in job 139c); no node's arithmetic changes.
+    // Ablate: GGML_CPU_J227_RUN_VERIFY=off.
+    if (cplan->spec_verify) {
+        const char * e = getenv("GGML_CPU_J227_RUN_VERIFY");
+        // fork: off when unset; the measured setting is GGML_CPU_J227_RUN_VERIFY=bytes=131072,fused
+        if (e && e[0] && strcmp(e, "off") != 0) {
+            const char * b = strstr(e, "bytes="); if (b) { const long v = atol(b + 6); if (v > 0) { srcfg.bytes = (size_t) v; } }
+            if (strstr(e, "ext"))   { srcfg.ext = 1; }
+            if (strstr(e, "fused")) { srcfg.fused = 1; }
+        }
+    }
+    // barrier mode (psched off) and dependency-schedule mode (psched on, the fork's default) both take runs.
+    // Under psched, thread 0 first waits until every thread has finished every slot before the run (thread 0
+    // now reads all rows of the run's inputs, not only its own), the other threads skip the run's slots but keep
+    // publishing progress (a waiter still needs thread 0's progress, and thread 0 publishes only after computing),
+    // and every thread waits at the end of the run until all have passed it, so no row-aligned wait the schedule
+    // omitted can observe a row thread 0 has not yet written.
+    const bool sruns = srcfg.mode != 0 && cplan->abort_callback == NULL && params.nth > 1 && params.nth >= srcfg.minth;
+    int srun_end = -1, srun_start = -1;
+    int steam = srcfg.team < params.nth ? srcfg.team : params.nth;   // job 139c: team size, 1 = thread 0 alone
+    // job 227 (GGML_CPU_J227_TEAM_VERIFY=K, read per graph, default 4 since session 59b; 0 or 1 = off): in a marked speculative verify compute, small
+    // runs are computed by a team of the first K threads (job 139c's team mode, rows split by ith / nth over the team, team
+    // barrier between nodes) instead of thread 0 alone. Hypothesis: at verify widths the run's serial work (the router's
+    // argsort, its top-k weights and the other row-local small ops) grows by row, and splitting rows across the team removes
+    // that per-row serial cost. Exact: every allow-listed op is row-local (each output row computed by one thread in a fixed
+    // order whatever nth), which is what job 139c's team mode relies on. Ablate: unset or 0.
+    {
+        const char * e = getenv("GGML_CPU_J227_TEAM_VERIFY");
+        const int kv = e ? atoi(e) : 0;   // fork: off when unset; the measured setting is 4 (with FA_VSTEAL); 0 or 1 = off
+        if (kv > 1 && cplan->spec_verify) { steam = kv < params.nth ? kv : params.nth; if (steam > 16) { steam = 16; } }
+    }
+    if (sruns && srcfg.plan && state->ith == 0) { ggml_small_run_plan_dump(cgraph, cplan, &srcfg, params.nth); }
+    if (srcfg.mode == 2 && state->ith == 0) {   // job 138h: counted and reported whether or not runs apply at this nth
+        atomic_fetch_add(&ggml_small_run_n_graphs, 1);
+        if (atomic_exchange(&ggml_small_run_report_set, 1) == 0) { atexit(ggml_small_run_report); }
+    }
+
+    struct ggml_psched_stage st;
+    int psched_slot = 0;
+    int psched_seq  = 0;
+    st.n = 0;
+
+#ifdef GGML_OUTSIDE_TRACE
+    const int ot_ith = state->ith;
+    if (ot_ith >= OT_MAXT)              { GGML_ABORT("OUTSIDE_TRACE: thread %d >= OT_MAXT %d", ot_ith, OT_MAXT); }
+    if (cgraph->n_nodes > OT_MAXN)      { GGML_ABORT("OUTSIDE_TRACE: graph has %d nodes > OT_MAXN %d", cgraph->n_nodes, OT_MAXN); }
+    ot_enter[ot_ith] = ggml_ot_now();
+    memset(ot_rec[ot_ith], 0, sizeof(ot_rec_t) * (size_t) cgraph->n_nodes);
+    uint64_t ot_b_prev = ot_bar;   // barrier ticks at the end of the previous node
+#endif
+
+    if (psched) {
+        // Every counter is zero before anyone publishes.
+        ggml_psched_publish(tp, state->ith, 0);
+        ggml_barrier(state->threadpool);
+    }
+
+    struct k154_state k154st;   // job 154
+    k154_state_init(&k154st);
+    const int k154f = k154_flags();
+
+    for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
+        struct ggml_tensor * node = cgraph->nodes[node_n];
+
+        if (ggml_op_is_empty(node->op)) {
+            // skip NOPs
+            continue;
+        }
+
+        if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+
+        if (k154f & 1) {   // job 154: prefetch the next matmul's first-chunk weights (hint only)
+            k154_hook(cgraph, node_n, state->ith, params.nth, &k154st, k154f);
+        }
+
+        if (sruns && !psched && node_n >= srun_end && node_n >= tail_run_end) {
+            srun_end = ggml_small_run_end(cgraph, cplan, node_n, &srcfg);
+            if (srcfg.mode == 2 && state->ith == 0 && srun_end > node_n) {
+                atomic_fetch_add(&ggml_small_run_n_runs, 1);
+                for (int k = node_n; k < srun_end; k++) {
+                    const struct ggml_tensor * c = cgraph->nodes[k];
+                    if (!ggml_op_is_empty(c->op) && (c->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) { atomic_fetch_add(&ggml_small_run_n_nodes, 1); }
+                }
+            }
+        }
+        if (sruns && !psched && node_n < srun_end) {
+            // job 139c: a fused slot (FUSED on) is one run item of nf + 1 nodes; every thread derives nf the same way
+            const int srun_nf = srcfg.fused ? ggml_cpu_fuse_len(cgraph, cplan, node_n) : 0;
+#ifdef GGML_OUTSIDE_TRACE
+            const uint64_t ot_s0 = ggml_ot_now();
+            uint64_t ot_c0 = ot_s0, ot_c1 = ot_s0;   // job 138h: compute window (team threads only); the rest of the node is wait
+            const int ot_n0_run = node_n;
+#endif
+            const bool srun_last = node_n + srun_nf + 1 >= srun_end;
+            if (state->ith < steam) {
+                struct ggml_compute_params p1 = params;
+                if (wslots > 1) {
+                    p1.wslot = ggml_psched_wslot(node_n, wslots);
+                    p1.wdata = (char *) cplan->work_data + (size_t) p1.wslot * wregion;
+                    p1.wsize = wregion;
+                }
+                p1.ith = state->ith;
+                p1.nth = steam;
+#ifdef GGML_SMALL_RUN_FAULT
+                if (!srun_last)   // deliberately broken build: the last item of every run is not computed
+#endif
+                {
+#ifdef GGML_OUTSIDE_TRACE
+                ot_c0 = ggml_ot_now();
+#endif
+#ifdef GGML_SMALL_RUN_TEAM_FAULT
+                if (!(steam > 1 && state->ith == steam - 1 && node->type == GGML_TYPE_F32))   // broken build (team only): the last team member computes no F32 node (job 227: integer outputs such as the router argsort ids are still computed, so the fault shows as wrong bytes, not an out-of-range expert id)
+#endif
+                if (srun_nf > 0) { ggml_cpu_try_fuse_ops(cgraph, node_n, &p1, cplan); } else { ggml_compute_forward(&p1, node); }
+#ifdef GGML_OUTSIDE_TRACE
+                ot_c1 = ggml_ot_now();
+#endif
+                }
+                if (steam > 1 && !srun_last) { ggml_small_team_barrier(state->threadpool, steam); }
+            }
+            node_n += srun_nf;
+            if (node_n + 1 >= srun_end && node_n + 1 < cgraph->n_nodes) {
+                ggml_barrier(state->threadpool);   // the run's one barrier
+            }
+#ifdef GGML_OUTSIDE_TRACE
+            {   // job 138h: compute is only the team's forward; the skip and the run's barrier are spin (ibar), not compute
+                const uint64_t ot_s1 = ggml_ot_now();
+                ot_rec_t * r = &ot_rec[ot_ith][ot_n0_run];
+                r->pre = 0; r->wait = 0;
+                r->comp = ot_c1 - ot_c0;
+                r->ibar = (ot_s1 - ot_s0) - r->comp;
+                r->t1 = ot_s0; r->t2 = ot_s1;
+                ot_b_prev = ot_bar;
+            }
+#endif
+            continue;
+        }
+
+        if (tail_runs && node_n >= tail_run_end) {
+            tail_run_end = ggml_tail_run_end(cgraph, node_n, params.nth);
+        }
+
+#ifdef GGML_OUTSIDE_TRACE
+        const uint64_t ot_a0 = ggml_ot_now();
+        const int      ot_n0 = node_n;
+#endif
+
+        if (psched) {
+            if (psched_slot >= st.n) {
+                ggml_psched_plan(cgraph, cplan, node_n, psched_seq, &st);
+                psched_slot = 0;
+                if (state->ith == 0) {
+                    if (node_n == 0) { ggml_psched_n_graph++; }
+                    ggml_psched_stats(&st, psched_seq);
+                    ggml_psched_dump(cgraph, &st, psched_seq);
+                }
+            }
+            GGML_ASSERT(st.gnode[psched_slot] == node_n);
+            if (sruns && node_n >= srun_end) {
+                srun_end = ggml_small_run_end(cgraph, cplan, node_n, &srcfg);
+                srun_start = node_n;
+                if (srcfg.mode == 2 && state->ith == 0 && srun_end > node_n) {
+                    atomic_fetch_add(&ggml_small_run_n_runs, 1);
+                    for (int k = node_n; k < srun_end; k++) {
+                        const struct ggml_tensor * c = cgraph->nodes[k];
+                        if (!ggml_op_is_empty(c->op) && (c->flags & GGML_TENSOR_FLAG_COMPUTE) != 0) { atomic_fetch_add(&ggml_small_run_n_nodes, 1); }
+                    }
+                }
+            }
+            if (sruns && node_n < srun_end) {
+                const int srun_nf = srcfg.fused ? ggml_cpu_fuse_len(cgraph, cplan, node_n) : 0;
+                GGML_ASSERT(st.fuse[psched_slot] == srun_nf);
+#ifdef GGML_OUTSIDE_TRACE
+                const uint64_t ot_s0 = ggml_ot_now();
+                uint64_t ot_c0 = ot_s0, ot_c1 = ot_s0;   // job 138h: compute window (team threads only)
+                const int ot_n0_run = node_n;
+#endif
+                const bool srun_last = node_n + srun_nf + 1 >= srun_end;
+                if (state->ith < steam) {
+                    if (node_n == srun_start) {
+                        ggml_psched_wait(tp, psched_seq, params.nth);   // everything before the run, on every thread
+                    }
+                    struct ggml_compute_params p1 = params;
+                    if (wslots > 1) {
+                        p1.wslot = ggml_psched_wslot(node_n, wslots);
+                        p1.wdata = (char *) cplan->work_data + (size_t) p1.wslot * wregion;
+                        p1.wsize = wregion;
+                    }
+                    p1.ith = state->ith;
+                    p1.nth = steam;
+#ifdef GGML_SMALL_RUN_FAULT
+                    if (!srun_last)   // deliberately broken build: the last item of every run is not computed
+#endif
+                    {
+#ifdef GGML_OUTSIDE_TRACE
+                    ot_c0 = ggml_ot_now();
+#endif
+#ifdef GGML_SMALL_RUN_TEAM_FAULT
+                    if (!(steam > 1 && state->ith == steam - 1 && node->type == GGML_TYPE_F32))   // broken build (team only): the last team member computes no F32 node (job 227: integer outputs such as the router argsort ids are still computed, so the fault shows as wrong bytes, not an out-of-range expert id)
+#endif
+                    if (srun_nf > 0) { ggml_cpu_try_fuse_ops(cgraph, node_n, &p1, cplan); } else { ggml_compute_forward(&p1, node); }
+#ifdef GGML_OUTSIDE_TRACE
+                    ot_c1 = ggml_ot_now();
+#endif
+                    }
+                    if (steam > 1 && !srun_last) { ggml_small_team_barrier(tp, steam); }
+                }
+                node_n += srun_nf;
+                psched_seq++;
+                psched_slot++;
+                ggml_psched_publish(tp, state->ith, psched_seq);
+                if (srun_last) {
+                    ggml_psched_wait(tp, psched_seq, params.nth);   // the run's end, on every thread
+                }
+#ifdef GGML_OUTSIDE_TRACE
+                {
+                    // job 138h: compute is only the team's forward; the pre-run and end-of-run progress waits are spin (ibar)
+                    const uint64_t ot_s1 = ggml_ot_now();
+                    ot_rec_t * r = &ot_rec[ot_ith][ot_n0_run];
+                    r->pre = 0; r->wait = 0;
+                    r->comp = ot_c1 - ot_c0;
+                    r->ibar = (ot_s1 - ot_s0) - r->comp;
+                    r->t1 = ot_s0; r->t2 = ot_s1;
+                    ot_b_prev = ot_bar;
+                }
+#endif
+                continue;
+            }
+            if (ggml_cpu_barrier_tree() && params.nth > 1 && psched_seq > 0 && st.wait[psched_slot] == psched_seq) {
+                // job 141: a full wait (everything before this slot, on every thread; every thread reaches
+                // this line for every slot with the same st.wait) is a barrier: the tree instead of the
+                // nth-line scan. Every thread has already published psched_seq, so a thread leaving it
+                // knows each thread's progress is at least psched_seq, exactly what the scan checks.
+                ggml_bar_tree(tp, state->ith, params.nth);
+            } else {
+                ggml_psched_wait(tp, st.wait[psched_slot], params.nth);
+            }
+        }
+
+        if (wslots > 1) {
+            params.wslot = ggml_psched_wslot(node_n, wslots);
+            params.wdata = (char *) cplan->work_data + (size_t) params.wslot * wregion;
+            params.wsize = wregion;
+        }
+
+#ifdef GGML_OUTSIDE_TRACE
+        const uint64_t ot_a1 = ggml_ot_now();
+        const uint64_t ot_b1 = ot_bar;
+        ot_first_bar = 0;
+#endif
+        // TODO: move fused-op detection into ggml_graph_plan so fusion decisions are made once at planning time
+        // Try fused ops, fall back to normal compute
+        const int tail_node_n0 = node_n;
+        const int n_fused = ggml_cpu_try_fuse_ops(cgraph, node_n, &params, cplan);
+        if (n_fused > 0) {
+            node_n += n_fused;
+        } else {
+            ggml_compute_forward(&params, node);
+        }
+#ifdef GGML_OUTSIDE_TRACE
+        {
+            const uint64_t ot_a2 = ggml_ot_now();
+            ot_rec_t * r = &ot_rec[ot_ith][ot_n0];
+            r->ibar = ot_bar - ot_b1;
+            r->wait = (ot_a1 - ot_a0) + (ot_b1 - ot_b_prev);
+            r->comp = (ot_a2 - ot_a1) - r->ibar;
+            r->t1   = ot_a1;
+            r->t2   = ot_a2;
+            r->pre  = ot_first_bar ? ot_first_bar - ot_a1 : 0;   // compute before the op's first own barrier (a matmul's quantisation)
+            ot_b_prev = ot_bar;
+        }
+#endif
+
+        if (psched) {
+            GGML_ASSERT(st.fuse[psched_slot] == n_fused);
+            psched_seq++;
+            psched_slot++;
+            ggml_psched_publish(tp, state->ith, psched_seq);
+            continue;
+        }
+
+        if (state->ith == 0 && cplan->abort_callback &&
+                cplan->abort_callback(cplan->abort_callback_data)) {
+            atomic_store_explicit(&tp->abort, node_n + 1, memory_order_relaxed);
+            tp->ec    = GGML_STATUS_ABORTED;
+        }
+
+        if (node_n + 1 < cgraph->n_nodes && !(n_fused == 0 && tail_node_n0 + 1 < tail_run_end)) {
+            ggml_barrier(state->threadpool);
+        }
+    }
+
+#ifdef GGML_USE_OPENMP
+    GGML_PRINT_DEBUG("thread #%d compute-done cplan %p\n", state->ith, (const void *)cplan);
+#else
+    GGML_PRINT_DEBUG("thread #%d compute-done cplan %p last-graph %d\n", state->ith, (const void *)cplan, state->last_graph);
+#endif
+
+    ggml_barrier(state->threadpool);
+
+#ifdef GGML_OUTSIDE_TRACE
+    if (ot_ith == 0) {
+        ggml_ot_dump(cgraph, params.nth, ggml_ot_now());
+    }
+#endif
 
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
     ggml_backend_cpu_riscv64_spacemit_clear_numa_thread_affinity_threaded(state->ith);
@@ -3324,6 +5608,10 @@ static struct ggml_threadpool * ggml_threadpool_new_impl(
         threadpool->n_graph          = 0;
         threadpool->n_barrier        = 0;
         threadpool->n_barrier_passed = 0;
+        for (int i = 0; i < GGML_BAR_TREE_NODES; i++) { atomic_store_explicit(&threadpool->bar_tree_cnt[i].v, 0, memory_order_relaxed); }   // job 141
+        atomic_store_explicit(&threadpool->bar_epoch, 0, memory_order_relaxed);
+        threadpool->small_team_cnt   = 0;
+        threadpool->small_team_gen   = 0;
         threadpool->current_chunk    = 0;
         threadpool->stop             = false;
         threadpool->pause            = tpp->paused;
@@ -3390,6 +5678,7 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_init();
+    ggml_cpu_extra_cache_init();
 
     GGML_ASSERT(cplan);
     GGML_ASSERT(cplan->n_threads > 0);
@@ -3416,6 +5705,9 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
         threadpool->ec               = GGML_STATUS_SUCCESS;
     }
 
+#ifdef GGML_OUTSIDE_TRACE
+    ot_g_begin = ggml_ot_now();
+#endif
 #ifdef GGML_USE_OPENMP
     if (n_threads > 1) {
         #pragma omp parallel num_threads(n_threads)
@@ -3455,6 +5747,10 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
 
     // don't leave affinity set on the main thread
     clear_numa_thread_affinity();
+#ifdef GGML_OUTSIDE_TRACE
+    ot_g_prev_end = ggml_ot_now();
+    ot_g_seq++;
+#endif
 
     enum ggml_status ret = threadpool->ec;
 
@@ -3503,6 +5799,34 @@ void ggml_cpu_fp32_to_fp16(const float * x, ggml_fp16_t * y, int64_t n) {
         vfloat32m2_t vx = __riscv_vle32_v_f32m2(&x[i], vl);
         vfloat16m1_t vy = __riscv_vfncvt_f_f_w_f16m1(vx, vl);
         __riscv_vse16_v_f16m1((_Float16 *)&y[i], vy, vl);
+    }
+#endif
+#if defined(__ARM_NEON) && !defined(__F16C__) && !defined(__riscv_zvfh)
+    // job 145 (A): the scalar fallback below, eight values at a time. FCVTN rounds to nearest
+    // even under the default FPCR exactly as the fallback's bit arithmetic does, for every
+    // non-NaN input; the fallback writes sign | 0x7E00 for every NaN, so NaN lanes are blended
+    // to that. Checked on all 2^32 inputs against the shipped (GCC-contracted) fallback:
+    // a standalone exhaustive test. Default off: GGML_CPU_F16CVT_NEON=on.
+    if (n >= 8 && ggml_cpu_f16cvt_neon()) {
+        const uint32x4_t nan_lim = vdupq_n_u32(0xFF000000u);
+        const uint16x8_t qnan    = vdupq_n_u16(0x7E00);
+        const uint16x8_t sgn     = vdupq_n_u16(0x8000);
+        for (; i + 7 < n; i += 8) {
+            const float32x4_t a = vld1q_f32(x + i);
+            const float32x4_t b = vld1q_f32(x + i + 4);
+            const uint16x8_t  h = vreinterpretq_u16_f16(vcvt_high_f16_f32(vcvt_f16_f32(a), b));
+            const uint32x4_t wa = vreinterpretq_u32_f32(a);
+            const uint32x4_t wb = vreinterpretq_u32_f32(b);
+            const uint16x8_t isnan = vcombine_u16(vmovn_u32(vcgtq_u32(vshlq_n_u32(wa, 1), nan_lim)),
+                                                  vmovn_u32(vcgtq_u32(vshlq_n_u32(wb, 1), nan_lim)));
+            const uint16x8_t nanv = vorrq_u16(vandq_u16(vcombine_u16(vshrn_n_u32(wa, 16), vshrn_n_u32(wb, 16)), sgn), qnan);
+            vst1q_u16((uint16_t *) (y + i), vbslq_u16(isnan, nanv, h));
+        }
+#ifdef GGML_BANK145_F16CVT_FAULT
+        // deliberately broken build only: the first value of every converted row is off by one ulp
+        y[0] ^= 1;
+#endif
+        if (ggml_cpu_j145_stats()) { atomic_fetch_add(&ggml_j145_n_cvt, 1); atomic_fetch_add(&ggml_j145_n_cvt_vals, i); }
     }
 #endif
     for (; i < n; ++i) {
@@ -3927,7 +6251,14 @@ void ggml_cpu_init(void) {
         {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+            env = getenv("GGML_CPU_FUSE_ALIAS_STATS");
+            if (env != NULL && atoi(env) == 1) { atexit(ggml_fuse_alias_stats_print); }
         }
+
+        ggml_tail_init();
+
+        ggml_j192_mm_init();   // job 194
+        k197_init();           // job 197
 
         is_first_call = false;
     }

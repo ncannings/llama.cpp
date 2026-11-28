@@ -1,5 +1,9 @@
 #pragma once
 
+// job 218: exact verify mode's widest batch (query rows); was 8 (jobs 192 to 206), raised to 32 for the perfect-draft
+// ceiling measurement; libllama's LLAMA_SPEC_VERIFY_MAX_TOKENS matches it
+#define GGML_J218_VMAX 32
+
 // GGML CPU internal header
 
 #include "ggml.h"
@@ -27,7 +31,27 @@ struct ggml_compute_params {
 
     // use reference implementation
     bool use_ref;
+
+    // mm-invoke: which work-buffer region this node was given, and therefore which of the
+    // threadpool's chunk counters it may use. Always 0 when work-buffer regions are off.
+    int wslot;
+
+    // mm-invoke: the graph's whole MUL_MAT and MUL_MAT_ID weight working set, from the cplan.
+    size_t mm_weight_bytes;
+
+    // job 195: from the cplan, set before the workers start and never written during the compute
+    bool spec_verify;
+    int  decode_kv_chunks;
 };
+
+// job 195: exact verify mode is engaged for this compute
+static inline bool ggml_cpu_params_spec_verify(const struct ggml_compute_params * params) {
+#ifdef GGML_BANK192_SCOPE_FAULT
+    (void) params; return true;   // deliberately broken build: the plan is ignored, every batch is treated as marked
+#else
+    return params->spec_verify;
+#endif
+}
 
 
 #if defined(_MSC_VER)
@@ -531,8 +555,8 @@ static __m256 __lasx_xvreplfr2vr_s(const float val) {
 // TODO: move to ggml-threading
 void ggml_barrier(struct ggml_threadpool * tp);
 
-void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int value);
-int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int value);
+void ggml_threadpool_chunk_set(struct ggml_threadpool * tp, int slot, int value);
+int  ggml_threadpool_chunk_add(struct ggml_threadpool * tp, int slot, int value);
 
 #ifdef __cplusplus
 }
