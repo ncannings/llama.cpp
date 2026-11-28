@@ -40,6 +40,7 @@ struct llama_memory_buffer {
 using llama_memory_buffers = std::map<ggml_backend_buffer_type_t, llama_memory_buffer>;
 
 struct llama_context {
+
     // init scheduler and compute buffers, reserve worst-case graphs
     llama_context(
             const llama_model & model,
@@ -245,6 +246,10 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
+    bool spec_verify = false;   // job 192: the caller marked the current decodes as speculative verify batches
+    std::vector<int32_t> j224_views;   // job 224: the current verify ubatch's per-row decode views (see process_ubatch)
+#define LLAMA_SPEC_VERIFY_MAX_TOKENS 32   // job 193: exact verify mode's widest batch (job 218: 8 -> 32, for the perfect-draft ceiling)
+
     ggml_status graph_compute(ggml_cgraph * gf, bool batched);
 
     // reserve a graph with a dummy ubatch of the specified size
@@ -377,6 +382,21 @@ private:
 
     // env: LLAMA_GRAPH_REUSE_DISABLE
     bool graph_reuse_disable = false;
+
+    // job 185, env LLAMA_DSV4_LAYER_MAJOR=N (default off): layer-major DSV4 prefill over groups of up to N full ubatches
+    uint32_t lm_n = 0;
+    std::vector<llama_ubatch> lm_ubs;
+    std::vector<uint32_t>     lm_nout;
+    llama_ubatch              lm_merged = {};
+    // engagement counter (env LLAMA_DSV4_LM_STATS=1, printed when the context is freed)
+    bool     lm_stats = false;
+    uint64_t lm_st_groups = 0, lm_st_group_ubatches = 0, lm_st_stock_ubatches = 0;
+    uint64_t lm_st_mmid_calls = 0, lm_st_mmid_rows = 0, lm_st_mmid_rows_min = 0, lm_st_mmid_rows_max = 0;
+
+    // number of ubatches (>= 2) for a layer-major group starting at the memory context's current ubatch, else 0
+    uint32_t lm_group_size(llama_memory_context_i * mctx) const;
+    // apply, build and compute one layer-major group; on success the memory context points at the group's last ubatch
+    llm_graph_result * process_lm_group(uint32_t G, llm_graph_type gtype, llama_memory_context_i * mctx, bool output_all, ggml_status & ret);
 
     // perf
     mutable int64_t t_start_us  = 0;

@@ -136,6 +136,8 @@ public:
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    void set_spec_rollback(bool on) override { spec_rollback = on; }   // job 193b
+    bool spec_rollback = false;
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -168,6 +170,12 @@ public:
 
     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
 
+    // Job 185 (LLAMA_DSV4_LAYER_MAJOR, default off): copy of the cell metadata, and a restore of such a copy. The
+    // layer-major DSV4 prefill applies N ubatches up front and then sets each ubatch's mask from the cells exactly as
+    // they stood right after that ubatch was applied (the state stock sees). Unused when the switch is off.
+    llama_kv_cells_vec lm_cells_save() const { return v_cells; }
+    void lm_cells_load(const llama_kv_cells_vec & c) { v_cells = c; }
+
     // state_read, plus the cells the restored tokens were placed in
     // a cache that mirrors another one (the qwen4exp indexer) must not search for its own cells: two searches agree only by luck
     //   sinfos_out: if set, filled with the layout used; a stream with no cells leaves an empty entry
@@ -184,6 +192,10 @@ public:
     //
 
     uint32_t get_n_kv(const slot_info & sinfo) const;
+
+    // job 224: the used-cell bound of sinfo's streams now, and the view get_n_kv gives for a given bound
+    uint32_t get_used_max_p1(const slot_info & sinfo) const;
+    uint32_t n_kv_for_used(uint32_t used_max_p1) const;
 
     // get views of the current state of the cache
     ggml_tensor * get_k(ggml_context * ctx, int32_t il, uint32_t n_kv, const slot_info & sinfo) const;
@@ -294,6 +306,11 @@ private:
     // the current index from where we start searching for a free slot in the ring buffer of KV cells (see find_slot())
     // note: this is not part of the KV state and it's only used to speed-up the find_slot() method
     std::vector<uint32_t> v_heads;
+
+    // job 193b: per stream, set by an exact-mode speculative rollback (spec_rollback) and cleared by any other removal,
+    // clear or state read: while set, find_slot does not restart its search at cell 0 ("enough unused cells before
+    // head"), a restart one-token decode of a single sequence never makes, so the next tokens land where it puts them
+    std::vector<uint8_t> v_exact_layout;
 
     // TODO: temporary until we refactor to be able to share the same cells between 2 kv caches [TAG_KV_CACHE_SHARE_CELLS]
     llama_kv_cache * other;

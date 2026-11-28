@@ -108,6 +108,10 @@ struct llama_memory_i {
     virtual void clear(bool data) = 0;
 
     virtual bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) = 0;
+
+    // job 193b: while on, seq_rm is a speculative-verify rollback in exact mode (llama_memory_seq_rm_spec sets it around
+    // one call); KV caches then place their insert head as one-token decode would. Default: no effect.
+    virtual void set_spec_rollback(bool on) { (void) on; }
     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
     virtual void seq_keep(llama_seq_id seq_id) = 0;
     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;

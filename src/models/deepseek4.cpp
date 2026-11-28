@@ -1222,6 +1222,11 @@ ggml_tensor * llama_model_deepseek4::graph::build_attention_impl(
 
 llama_model_deepseek4::graph::graph(const llama_model & model, const llm_graph_params & params) :
     llm_graph_context(params) {
+    if (params.lm_ubatches != nullptr) {
+        build_layer_major(model, params);
+        return;
+    }
+
     ggml_tensor * cur;
 
     ggml_tensor * inp = build_inp_embd(model.tok_embd);
@@ -1499,4 +1504,215 @@ llama_model_deepseek4::graph_mtp::graph_mtp(const llama_model & model, const llm
 
     res->t_logits = cur;
     ggml_build_forward_expand(gf, cur);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Job 185 (LLAMA_DSV4_LAYER_MAJOR=N, default off): layer-major prefill over a group of G full ubatches.
+//
+// Hypothesis: at ubatch 512 every graph streams all expert weights once for about 12 rows per expert, so the MoE is
+// weight-stream bound; running one MoE block over G x 512 tokens per layer reads each expert once per G ubatches.
+//
+// Identity (tier 1, byte-identical to stock at the logits): for each layer, each ubatch's attention sub-block (hyper-
+// connection pre/post, attention with the indexer, the compressors and every KV and compressor-state write) runs in
+// ubatch order with that ubatch's own positions, masks, KV views and plans, exactly as stock's per-ubatch graph; the
+// node order puts ubatch u's cache reads before ubatch u + 1's cache writes. Every dense matmul (attention projections,
+// the F32 hyper-connection mixes, the router logits, the shared expert, the head) runs per ubatch on its own 512 rows.
+// Only the router's per-token tail (sqrt-softplus, bias, top-k, weights), the three MUL_MAT_ID nodes, the SwiGLU and the
+// weighted expert sum see G x 512 rows: each output row of those depends only on that token's row (stock's repacked
+// MUL_MAT_ID is one GEMV per (token, expert); the fork's expert paths are gated row-count independent).
+// Concatenations are exact copies.
+//
+// Ablate: unset LLAMA_DSV4_LAYER_MAJOR (stock graph). LLAMA_DSV4_LM_STATS=1 prints the engagement counter at exit.
+// -DLLAMA_LM185_FAULT: a planted fault (ubatch u > 0 builds its attention after ubatch u + 1's cache writes, i.e. one
+// ubatch's attention sees the next ubatch's KV); the byte gate must report DIFFER.
+// ---------------------------------------------------------------------------------------------------------------------
+
+static ggml_tensor * dsv4_lm_concat_rows(ggml_context * ctx, std::vector<ggml_tensor *> parts) {
+    // balanced tree of exact copies along dim 1
+    GGML_ASSERT(!parts.empty());
+    while (parts.size() > 1) {
+        std::vector<ggml_tensor *> next;
+        for (size_t i = 0; i + 1 < parts.size(); i += 2) {
+            next.push_back(ggml_concat(ctx, parts[i], parts[i + 1], 1));
+        }
+        if (parts.size() % 2 == 1) {
+            next.push_back(parts.back());
+        }
+        parts.swap(next);
+    }
+    return parts[0];
+}
+
+void llama_model_deepseek4::graph::build_layer_major(const llama_model & model, const llm_graph_params & params) {
+    const auto & ubs  = *params.lm_ubatches;
+    const auto & nout = *params.lm_n_outputs;
+    const size_t G    = ubs.size();
+    const int64_t T   = ubs[0].n_tokens;
+    const int64_t hc  = hparams.dsv4_hc_mult;
+
+    GGML_ASSERT(G >= 2 && nout.size() == G);
+    GGML_ASSERT((int64_t) n_tokens == (int64_t) G*T);
+    GGML_ASSERT(ubatch.embd == nullptr);
+    for (const auto & ub : ubs) {
+        GGML_ASSERT((int64_t) ub.n_tokens == T);
+    }
+
+    const auto * dctx = static_cast<const llama_kv_cache_dsv4_context *>(mctx);
+    GGML_ASSERT(dctx->lm_group_size() == G);
+
+    ggml_tensor * inp     = build_inp_embd(model.tok_embd);   // [n_embd, G*T], one exact get_rows per token
+    ggml_tensor * inp_pos = build_inp_pos();                  // [G*T]
+
+    std::vector<llm_graph_input_dsv4 *> inp_dsv4(G);
+    std::vector<ggml_tensor *> pos(G), inpL(G);
+    for (size_t u = 0; u < G; ++u) {
+        dctx->lm_select(u, false);
+        inp_dsv4[u] = build_inp_dsv4_lm(ubs[u], u);
+        ggml_build_forward_expand(gf, inp_dsv4[u]->get_raw()->self_kq_mask);
+
+        pos[u] = ggml_view_1d(ctx0, inp_pos, T, u*T*ggml_element_size(inp_pos));
+
+        ggml_tensor * x = ggml_view_2d(ctx0, inp, n_embd, T, inp->nb[1], u*T*inp->nb[1]);
+        x = ggml_reshape_3d(ctx0, x, n_embd, 1, T);
+        inpL[u] = ggml_repeat_4d(ctx0, x, n_embd, hc, T, 1);
+        cb(inpL[u], "hc_init", -1);
+    }
+
+    std::vector<ggml_tensor *> res2(G), post2(G), comb2(G), ffn_in(G), logits(G), shexp(G);
+
+    for (int il = 0; il < n_layer; ++il) {
+        const auto & layer = model.layers[il];
+
+        // attention: per ubatch, in ubatch order, each with its own inputs and memory-context view
+#ifdef LLAMA_LM185_FAULT
+        // planted fault: ubatch 0's attention is built after ubatch 1's (so ubatch 1's cache writes precede ubatch 0's
+        // reads, and ubatch 1 reads the state before ubatch 0 wrote it)
+        std::vector<size_t> order(G);
+        for (size_t u = 0; u < G; ++u) { order[u] = u; }
+        std::swap(order[0], order[1]);
+#endif
+        for (size_t k = 0; k < G; ++k) {
+#ifdef LLAMA_LM185_FAULT
+            const size_t u = order[k];
+#else
+            const size_t u = k;
+#endif
+            dctx->lm_select(u, false);
+
+            ggml_tensor * residual = inpL[u];
+            ggml_tensor * post = nullptr;
+            ggml_tensor * comb = nullptr;
+
+            ggml_tensor * cur = build_hc_pre(inpL[u], layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base, &post, &comb, il);
+            cb(cur, "hc_attn_pre", il);
+
+            cur = build_norm(cur, layer.attn_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur, "attn_norm", il);
+
+            cur = build_attention(model, inp_dsv4[u], cur, pos[u], il);
+
+            inpL[u] = build_hc_post(cur, residual, post, comb, il);
+            cb(inpL[u], "hc_attn_post", il);
+
+            // order: every node of ubatch u's attention precedes ubatch u + 1's cache writes
+            ggml_build_forward_expand(gf, inpL[u]);
+        }
+
+        // per-ubatch dense part of the FFN: hyper-connection pre, norm, router logits, shared expert
+        for (size_t u = 0; u < G; ++u) {
+            res2[u] = inpL[u];
+            ggml_tensor * cur = build_hc_pre(inpL[u], layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, &post2[u], &comb2[u], il);
+            cb(cur, "hc_ffn_pre", il);
+
+            ggml_build_forward_expand(gf, res2[u]);
+            ggml_build_forward_expand(gf, post2[u]);
+            ggml_build_forward_expand(gf, comb2[u]);
+
+            cur = build_norm(cur, layer.ffn_norm, nullptr, LLM_NORM_RMS, il);
+            cb(cur, "ffn_norm", il);
+            ffn_in[u] = cur;
+
+            // stock's router matmul (build_moe_ffn), per ubatch
+            logits[u] = build_lora_mm(layer.ffn_gate_inp, cur);
+            if (hparams.expert_gating_func == LLAMA_EXPERT_GATING_FUNC_TYPE_SQRT_SOFTPLUS) {
+                ggml_prec_set_acc(logits[u], GGML_PREC_F32);
+            }
+            cb(logits[u], "ffn_moe_logits", il);
+
+            shexp[u] = build_ffn(cur,
+                    layer.ffn_up_shexp, nullptr, nullptr,
+                    layer.ffn_gate_shexp, nullptr, nullptr,
+                    layer.ffn_down_shexp, nullptr, nullptr,
+                    nullptr, LLM_FFN_SILU, LLM_FFN_PAR, il);
+            cb(shexp[u], "ffn_shexp", il);
+        }
+
+        // one MoE block over the G*T tokens: router tail, MUL_MAT_ID up/gate/down, SwiGLU, weighted sum
+        ggml_tensor * x_all  = dsv4_lm_concat_rows(ctx0, ffn_in);
+        ggml_tensor * lg_all = dsv4_lm_concat_rows(ctx0, logits);
+        cb(x_all,  "lm_ffn_in", il);
+        cb(lg_all, "lm_moe_logits", il);
+
+        ggml_tensor * selected_experts = nullptr;
+        ggml_tensor * exp_probs_b = layer.ffn_exp_probs_b;
+        if ((uint32_t) il < hparams.dsv4_hash_layer_count) {
+            selected_experts = ggml_get_rows(ctx0, layer.ffn_gate_tid2eid, res->t_inp_tokens);
+            exp_probs_b = nullptr;
+        }
+
+        ggml_tensor * moe_all = build_moe_ffn(x_all,
+                layer.ffn_gate_inp,
+                layer.ffn_up_exps,
+                layer.ffn_gate_exps,
+                layer.ffn_down_exps,
+                exp_probs_b,
+                n_expert, hparams.n_expert_used(),
+                LLM_FFN_SILU, hparams.expert_weights_norm,
+                hparams.expert_weights_scale,
+                (llama_expert_gating_func_type) hparams.expert_gating_func,
+                il,
+                lg_all,
+                nullptr,
+                nullptr,
+                nullptr,
+                nullptr,
+                selected_experts);
+        cb(moe_all, "ffn_moe_out", il);
+
+        for (size_t u = 0; u < G; ++u) {
+            ggml_tensor * moe_u = ggml_view_2d(ctx0, moe_all, n_embd, T, moe_all->nb[1], u*T*moe_all->nb[1]);
+            ggml_tensor * cur = ggml_add(ctx0, moe_u, shexp[u]);
+            cb(cur, "ffn_out", il);
+
+            inpL[u] = build_hc_post(cur, res2[u], post2[u], comb2[u], il);
+            inpL[u] = build_cvec(inpL[u], il);
+            cb(inpL[u], "l_last", il);
+        }
+    }
+
+    // head, per ubatch on its own output rows
+    res->t_logits_lm.assign(G, nullptr);
+    for (size_t u = 0; u < G; ++u) {
+        if (nout[u] == 0) {
+            continue;
+        }
+        ggml_tensor * out_ids = build_inp_out_ids_lm(ubs[u], u, nout[u]);
+        ggml_tensor * flat = ggml_reshape_2d(ctx0, inpL[u], n_embd*hc, T);
+        ggml_tensor * flat_out = ggml_get_rows(ctx0, flat, out_ids);
+        ggml_tensor * x = ggml_reshape_3d(ctx0, flat_out, n_embd, hc, nout[u]);
+
+        ggml_tensor * cur = build_hc_head(x, model.hc_head_fn, model.hc_head_scale, model.hc_head_base);
+        cb(cur, "hc_head", -1);
+
+        cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
+        cb(cur, "result_norm", -1);
+
+        cur = ggml_mul_mat(ctx0, model.output, cur);
+        cb(cur, "result_output", -1);
+        res->t_logits_lm[u] = cur;
+
+        ggml_build_forward_expand(gf, cur);
+    }
+
+    dctx->lm_select(G - 1, false);
 }

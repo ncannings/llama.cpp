@@ -138,6 +138,7 @@ llama_kv_cache::llama_kv_cache(
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_heads[s] = 0;
     }
+    v_exact_layout.assign(n_stream, 0);   // job 193b
 
     v_cells.resize(n_stream);
     for (uint32_t s = 0; s < n_stream; ++s) {
@@ -370,6 +371,7 @@ void llama_kv_cache::clear(bool data) {
     for (uint32_t s = 0; s < n_stream; ++s) {
         v_cells[s].reset();
         v_heads[s] = 0;
+        v_exact_layout[s] = 0;   // job 193b
     }
 
     if (data) {
@@ -402,25 +404,47 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
 
         uint32_t new_head = cells.size();
 
+        // job 193b: in a speculative-verify rollback in exact mode (spec_rollback, set only by llama_memory_seq_rm_spec)
+        // head goes to the freed cell of the LOWEST POSITION, where the first removed token was placed and where
+        // one-token decode would place it, also when the removed run wrapped round the ring (SWA cache, swa_full off).
+        // Stock's rule (lowest cell index, only backwards) puts the next token elsewhere after a wrap, which changes the
+        // cell order flash attention reduces over. Every other caller keeps stock's rule byte for byte.
+#ifdef LLAMA_BANK193B_SCOPE_FAULT
+        const bool exact_head = true;   // deliberately broken build: the scope is ignored
+#else
+        const bool exact_head = spec_rollback;
+#endif
+        llama_pos new_head_pos = std::numeric_limits<llama_pos>::max();
+        uint32_t  min_freed    = cells.size();
+
         for (uint32_t i = 0; i < cells.size(); ++i) {
             if (!cells.pos_in(i, p0, p1)) {
                 continue;
             }
 
+            const llama_pos pos_i = cells.pos_get(i);
             if (cells.seq_has(i, seq_id) && cells.seq_rm(i, seq_id)) {
-                if (new_head == cells.size()) {
+                if (exact_head) {
+                    if (pos_i < new_head_pos) {
+                        new_head_pos = pos_i;
+                        new_head     = i;
+                    }
+                    min_freed = std::min(min_freed, i);
+                } else if (new_head == cells.size()) {
                     new_head = i;
                 }
             }
         }
 
         // If we freed up a slot, set head to it so searching can start there.
-        if (new_head != cells.size() && new_head < head) {
+        if (new_head != cells.size() && (new_head < head || (exact_head && min_freed < head))) {
             head = new_head;
         }
+        v_exact_layout[seq_to_stream[seq_id]] = exact_head ? 1 : 0;   // job 193b: any other removal restores stock's search
     } else {
         // match any sequence
         for (uint32_t s = 0; s < n_stream; ++s) {
+            v_exact_layout[s] = 0;   // job 193b
             auto & cells = v_cells[s];
             auto & head  = v_heads[s];
 
@@ -1002,7 +1026,7 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
 
         // if we have enough unused cells before the current head ->
         //   better to start searching from the beginning of the cache, hoping to fill it
-        if (head_cur > cells.get_used() + 2*n_tokens) {
+        if (head_cur > cells.get_used() + 2*n_tokens && !v_exact_layout[seq_to_stream[seq_id]]) {   // job 193b
             head_cur = 0;
         }
 
@@ -1245,6 +1269,19 @@ const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
     return v_cells[seq_to_stream[seq_id]];
+}
+
+uint32_t llama_kv_cache::get_used_max_p1(const slot_info & sinfo) const {
+    uint32_t result = 0;
+    for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+        result = std::max(result, v_cells[sinfo.strm[s]].used_max_p1());
+    }
+    return result;
+}
+
+uint32_t llama_kv_cache::n_kv_for_used(uint32_t used_max_p1) const {
+    const uint32_t n_pad_cur = std::max(n_pad, 256u);
+    return std::min(get_size(), std::max(n_pad_cur, GGML_PAD(used_max_p1, n_pad_cur)));
 }
 
 uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
@@ -2121,6 +2158,7 @@ void llama_kv_cache::state_write(llama_io_write_i & io, llama_seq_id seq_id, lla
 }
 
 void llama_kv_cache::state_read(llama_io_read_i & io, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    std::fill(v_exact_layout.begin(), v_exact_layout.end(), 0);   // job 193b
     state_read_sinfo(io, seq_id, flags, nullptr, nullptr);
 }
 

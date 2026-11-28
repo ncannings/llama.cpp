@@ -751,6 +751,15 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1);
 
+    // job 193b: llama_memory_seq_rm for the rollback after a speculative verify batch that ran in exact mode (marked with
+    // llama_set_spec_verify): the KV caches place their next token where one-token decode would, also across a ring
+    // wrap. Use it for that rollback only; every other removal stays on llama_memory_seq_rm (stock's behaviour).
+    LLAMA_API bool llama_memory_seq_rm_spec(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos p0,
+                 llama_pos p1);
+
     // Copy all tokens that belong to the specified sequence to another sequence
     // p0 < 0 : [0,  p1]
     // p1 < 0 : [p0, inf)
@@ -995,6 +1004,14 @@ extern "C" {
     // n_threads is the number of threads used for generation (single token)
     // n_threads_batch is the number of threads used for prompt and batch processing (multiple tokens)
     LLAMA_API void llama_set_n_threads(struct llama_context * ctx, int32_t n_threads, int32_t n_threads_batch);
+
+    // job 192: mark the following llama_decode calls as speculative verify batches (until set back to false). Only marked
+    // batches engage GGML_CPU_FA_VERIFY in the CPU backend; unmarked batches keep stock's arithmetic.
+    LLAMA_API void llama_set_spec_verify(struct llama_context * ctx, bool on);
+
+    // job 193: the widest batch exact verify mode accepts (tokens per llama_decode). A marked batch wider than this is
+    // rejected by llama_decode (returns -1, memory unchanged); callers must not mark it (llama-server declines and logs).
+    LLAMA_API int32_t llama_spec_verify_max_tokens(const struct llama_context * ctx);
 
     // Get the number of threads used for generation of a single token.
     LLAMA_API int32_t llama_n_threads(struct llama_context * ctx);

@@ -22,6 +22,24 @@ extern "C" {
 
         // use only reference implementations
         bool use_ref;
+
+        // mm-invoke: work-buffer REGIONS. work_slots > 1 means work_data is cut into
+        // work_slots regions of work_region bytes each and node n of the graph is given
+        // region n % work_slots as its wdata, instead of every node sharing one buffer.
+        // Zero and one are the upstream behaviour: one region, shared.
+        size_t work_region;
+        int    work_slots;
+
+        // mm-invoke: the total bytes of every MUL_MAT and MUL_MAT_ID weight this graph
+        // reads, which is the decode step's weight working set. The static single-row split
+        // is taken only while this fits the cache (GGML_CPU_MM_STATIC_MAX_MB).
+        size_t mm_weight_bytes;
+
+        // job 195: the speculative-verify plan of this compute (immutable once the workers start). spec_verify marks
+        // the graph as a speculative verify batch (exact mode); decode_kv_chunks is the KV chunk count of one-token
+        // decode (its thread count), which exact mode reproduces whatever the number of workers.
+        bool spec_verify;
+        int  decode_kv_chunks;
     };
 
     // numa strategies
@@ -68,6 +86,14 @@ extern "C" {
                                        int   n_threads, /* = GGML_DEFAULT_N_THREADS */
                     struct ggml_threadpool * threadpool /* = NULL */ );
     GGML_BACKEND_API enum ggml_status  ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan);
+
+    // job 195: ggml_graph_plan with the speculative-verify plan (sizes exact mode's scratch; aborts on a bad plan)
+    GGML_BACKEND_API struct ggml_cplan ggml_graph_plan_spec(
+                  const struct ggml_cgraph * cgraph,
+                                       int   n_threads,
+                    struct ggml_threadpool * threadpool,
+                                      bool   spec_verify,
+                                       int   decode_kv_chunks);
 
     // same as ggml_graph_compute() but the work data is allocated as a part of the context
     // note: the drawback of this API is that you must have ensured that the context has enough memory for the work data
@@ -137,6 +163,10 @@ extern "C" {
     GGML_BACKEND_API void ggml_backend_cpu_set_abort_callback(ggml_backend_t backend_cpu, ggml_abort_callback abort_callback, void * abort_callback_data);
 
     GGML_BACKEND_API void ggml_backend_cpu_set_use_ref(ggml_backend_t backend_cpu, bool use_ref);
+    // job 195: the plan for this backend's next graph computes (per backend instance; libllama sets it before each compute)
+    GGML_BACKEND_API void ggml_backend_cpu_set_spec_verify(ggml_backend_t backend_cpu, bool spec_verify, int decode_kv_chunks);
+    // job 224: per-row decode views of the next exact verify compute: [raw_b, csa_b, hca_b, n, d_raw[n], d_csa[n], d_hca[n]]
+    GGML_BACKEND_API void ggml_backend_cpu_j224_set_views(const int32_t * v, int n);
 
     GGML_BACKEND_API ggml_backend_reg_t ggml_backend_cpu_reg(void);
 

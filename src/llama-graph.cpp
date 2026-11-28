@@ -1050,6 +1050,14 @@ bool llm_graph_input_dsv4::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_lm_ubatch::set_input(const llama_ubatch * ubatch) {
+    GGML_UNUSED(ubatch);
+    if (mctx != nullptr) {
+        mctx->lm_select(u, true);
+    }
+    inner->set_input(&ub);
+}
+
 void llm_graph_input_attn_cross::set_input(const llama_ubatch * ubatch) {
     GGML_ASSERT(cross_kq_mask);
 
@@ -1330,6 +1338,8 @@ void llm_graph_result::reset() {
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
 
+    t_logits_lm.clear();
+
     t_sampled.clear();
     t_sampled_probs.clear();
     t_sampled_logits.clear();
@@ -1362,6 +1372,11 @@ void llm_graph_result::set_inputs(const llama_ubatch * ubatch) {
 void llm_graph_result::set_outputs(const llm_graph_params & params) {
     if (t_logits != nullptr) {
         ggml_set_output(t_logits);
+    }
+    for (auto * t : t_logits_lm) {
+        if (t != nullptr) {
+            ggml_set_output(t);
+        }
     }
     if (t_embd != nullptr) {
         ggml_set_output(t_embd);
@@ -1727,6 +1742,20 @@ llm_graph_qkv llm_graph_context::build_qkv(
         if (reshape && hparams.f_clamp_kqv > 0.0f) {
             Vcur = ggml_clamp(ctx0, Vcur, -hparams.f_clamp_kqv, hparams.f_clamp_kqv);
             cb(Vcur, "Vcur_clamped", il);
+        }
+        // Job 129: put the Q, K and V projections next to each other in the graph, so the CPU
+        // backend can run them as one shared-input matmul group (GGML_CPU_MM_GROUP, which this
+        // reads too; unset keeps the original order). Only the order of nodes changes, not an op.
+        {
+            static const bool adjacent = [] {
+                const char * e = getenv("GGML_CPU_MM_GROUP");
+                return e != nullptr && strcmp(e, "on") == 0;
+            }();
+            if (adjacent) {
+                ggml_build_forward_expand(gf, Qcur);
+                ggml_build_forward_expand(gf, Kcur);
+                ggml_build_forward_expand(gf, Vcur);
+            }
         }
         if (reshape) {
             Qcur = ggml_reshape_3d(ctx0, Qcur, n_embd_head_q, n_head_q, n_tokens);
@@ -2489,6 +2518,18 @@ ggml_tensor * llm_graph_context::build_inp_out_ids() const {
     ggml_set_input(cur);
 
     res->add_input(std::move(inp));
+
+    return cur;
+}
+
+ggml_tensor * llm_graph_context::build_inp_out_ids_lm(const llama_ubatch & ub, size_t u, uint32_t n_outputs_u) const {
+    auto inp = std::make_unique<llm_graph_input_out_ids>(hparams, cparams, n_outputs_u);
+
+    ggml_tensor * cur = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_outputs_u);
+    ggml_set_input(cur);
+    inp->out_ids = cur;
+
+    res->add_input(std::make_unique<llm_graph_input_lm_ubatch>(std::move(inp), ub, u, nullptr));
 
     return cur;
 }
@@ -3461,6 +3502,37 @@ llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4() const {
     inp->inp_lid.k_rot = mctx_cur->get_lid()->build_input_k_rot(ctx0);
 
     return (llm_graph_input_dsv4 *) res->add_input(std::move(inp));
+}
+
+llm_graph_input_dsv4 * llm_graph_context::build_inp_dsv4_lm(const llama_ubatch & ub, size_t u) const {
+    // build_inp_dsv4 with ubatch u in place of the graph's ubatch; the caller has selected the memory context to u
+    const auto * mctx_cur = static_cast<const llama_kv_cache_dsv4_context *>(mctx);
+    const auto * raw_ctx  = mctx_cur->get_raw();
+
+    auto inp_raw = std::make_unique<llm_graph_input_dsv4_raw>(cparams, raw_ctx);
+
+    const int64_t n_stream = mctx_cur->get_csa_plan(ub).n_stream;
+
+    GGML_ASSERT(hparams.swa_type != LLAMA_SWA_TYPE_NONE && "DSV4 expects SWA raw cache");
+
+    inp_raw->self_k_idxs = raw_ctx->build_input_k_idxs(ctx0, ub);
+    inp_raw->self_kq_mask = dsv4_build_raw_kq_mask(ctx0, raw_ctx, ub, cparams, n_stream);
+    inp_raw->self_kq_mask_cnv = inp_raw->self_kq_mask;
+
+    inp_raw->self_k_rot = raw_ctx->build_input_k_rot(ctx0);
+    auto inp = std::make_unique<llm_graph_input_dsv4>(cparams, std::move(inp_raw), mctx_cur);
+
+    dsv4_build_comp_inputs(ctx0, inp->inp_csa, mctx_cur->get_csa_plan(ub), "csa", cparams, n_stream);
+    dsv4_build_comp_inputs(ctx0, inp->inp_hca, mctx_cur->get_hca_plan(ub), "hca", cparams, n_stream);
+    dsv4_build_comp_inputs(ctx0, inp->inp_lid, mctx_cur->get_lid_plan(ub), "lid", cparams, n_stream);
+    inp->inp_csa.k_rot = mctx_cur->get_csa()->build_input_k_rot(ctx0);
+    inp->inp_hca.k_rot = mctx_cur->get_hca()->build_input_k_rot(ctx0);
+    inp->inp_lid.k_rot = mctx_cur->get_lid()->build_input_k_rot(ctx0);
+
+    llm_graph_input_dsv4 * ret = inp.get();
+    res->add_input(std::make_unique<llm_graph_input_lm_ubatch>(std::move(inp), ub, u, mctx_cur));
+
+    return ret;
 }
 
 ggml_tensor * llm_graph_context::build_rs(

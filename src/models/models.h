@@ -1317,6 +1317,9 @@ struct llama_model_deepseek4 : public llama_model_base {
         ggml_tensor * build_hc_sinkhorn(
                 ggml_tensor * comb,
                 int il) const;
+
+        // job 185 (LLAMA_DSV4_LAYER_MAJOR, default off): the layer-major group graph
+        void build_layer_major(const llama_model & model, const llm_graph_params & params);
     };
 
     struct graph_mtp : public graph {

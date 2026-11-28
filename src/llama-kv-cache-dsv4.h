@@ -123,6 +123,7 @@ public:
     void clear(bool data) override;
 
     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+    void set_spec_rollback(bool on) override;   // job 193b
     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
     void seq_keep(llama_seq_id seq_id)                                                          override;
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
@@ -214,6 +215,14 @@ public:
     void set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const;
     void set_input_k_rot(ggml_tensor * dst) const;
 
+    // Job 224: per row of the applied ubatch, the raw view its one-token decode would have had (rows 0 .. r applied); empty
+    // when the ubatch has more than one stream or the rows' bound does not reproduce the batch's view
+    const std::vector<int32_t> & get_row_n_kv() const { return row_n_kv; }
+
+    // Job 185 (layer-major prefill): point this context at ubatch i with the n_kv it had when i was applied.
+    void lm_seek(size_t i, uint32_t n_kv_i) { i_next = i; n_kv = n_kv_i; }
+    llama_kv_cache * lm_kv_swa() const { return kv_swa; }
+
 private:
     size_t i_next = 0;
 
@@ -223,6 +232,7 @@ private:
     slot_info_vec_t sinfos_read;
     std::vector<llama_ubatch> ubatches;
     std::vector<llama_ubatch> ubatches_write;
+    std::vector<int32_t> row_n_kv;   // job 224
 
     const llama_memory_context_ptr ctx_base_mem;
     const llama_memory_context_ptr ctx_swa_mem;
@@ -254,6 +264,9 @@ public:
 
     ggml_tensor * build_input_k_rot(ggml_context * ctx) const;
     void set_input_k_rot(ggml_tensor * dst) const;
+
+    // Job 185 (layer-major prefill): point this context at ubatch i.
+    void lm_seek(size_t i) { if (!ubatches.empty()) { i_cur = i; } }
 
 private:
     llama_kv_cache * kv;
@@ -371,7 +384,28 @@ public:
     const comp_plan & get_hca_plan(const llama_ubatch & ubatch) const;
     const comp_plan & get_lid_plan(const llama_ubatch & ubatch) const;
 
+    //
+    // Job 185 (LLAMA_DSV4_LAYER_MAJOR, default off): layer-major prefill over a group of G ubatches.
+    // The caller applies the group's ubatches in order (next() + apply() as stock), calling lm_record() after each apply.
+    // lm_select(u) then points every sub-context at group ubatch u and restores the SWA cell metadata to what it was right
+    // after u was applied, so graph building and set_input see exactly stock's per-ubatch state. lm_select(G - 1) leaves the
+    // real post-group state (identical to applying all G). Nothing here runs when the switch is off.
+    //
+
+    // number of consecutive ubatches from the current one with n_tokens == n_ubatch, token input, one graph stream
+    uint32_t lm_count_full(uint32_t n_ubatch) const;
+    void lm_begin();
+    void lm_record();
+    // cells: also restore the SWA cell metadata (needed for set_input, not for graph building)
+    void lm_select(size_t u, bool cells) const;
+    size_t lm_group_size() const { return lm_n_kv.size(); }
+
 private:
+    size_t lm_i0 = 0;
+    std::vector<uint32_t> lm_n_kv;
+    std::vector<llama_kv_cells_vec> lm_cells;
+    mutable int lm_loaded = -1;
+
     size_t i_next = 0;
 
     std::vector<llama_ubatch> ubatches;

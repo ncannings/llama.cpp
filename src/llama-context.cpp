@@ -11,9 +11,11 @@
 #include "llama-model.h"
 #include "llama-ext.h"
 #include "llama-sampler.h"
+#include "llama-kv-cache-dsv4.h"
 #include "llama.h"
 
 #include <cinttypes>
+#include <cstdio>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -284,6 +286,17 @@ llama_context::llama_context(
         }
     }
 
+    // job 185: LLAMA_DSV4_LAYER_MAJOR=N (N >= 2) turns on the layer-major DSV4 prefill (default off)
+    {
+        const char * e = getenv("LLAMA_DSV4_LAYER_MAJOR");
+        lm_n = (e != nullptr && atoi(e) >= 2 && model.arch == LLM_ARCH_DEEPSEEK4) ? (uint32_t) atoi(e) : 0;
+        const char * st = getenv("LLAMA_DSV4_LM_STATS");
+        lm_stats = st != nullptr && atoi(st) != 0;
+        if (lm_n > 0) {
+            LLAMA_LOG_INFO("%s: job 185 layer-major DSV4 prefill on, up to %u ubatches per group\n", __func__, lm_n);
+        }
+    }
+
     // ref: https://github.com/ggml-org/llama.cpp/pull/17046#discussion_r2503085732
     cparams.n_ctx = GGML_PAD(cparams.n_ctx, 256);
 
@@ -482,6 +495,15 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    if (lm_stats) {
+        fprintf(stderr, "job185 stats: LLAMA_DSV4_LAYER_MAJOR=%u: layer-major groups %llu (ubatches %llu), stock-path ubatches %llu, "
+                "group MUL_MAT_ID calls %llu, token rows per call min %llu max %llu mean %.1f\n",
+                lm_n, (unsigned long long) lm_st_groups, (unsigned long long) lm_st_group_ubatches,
+                (unsigned long long) lm_st_stock_ubatches, (unsigned long long) lm_st_mmid_calls,
+                (unsigned long long) lm_st_mmid_rows_min, (unsigned long long) lm_st_mmid_rows_max,
+                lm_st_mmid_calls ? (double) lm_st_mmid_rows / lm_st_mmid_calls : 0.0);
+    }
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.hparams.no_alloc && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -595,7 +617,8 @@ void llama_context::sched_reserve() {
     const uint32_t n_seqs = cparams.n_seq_max;
     const uint32_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
 
-    const size_t max_nodes = this->graph_max_nodes(n_tokens);
+    // job 185: a layer-major group graph holds up to lm_n attention sub-blocks per layer
+    const size_t max_nodes = (size_t) this->graph_max_nodes(n_tokens) * (lm_n >= 2 ? lm_n + 1 : 1);
 
     LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
 
@@ -1340,6 +1363,29 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         return nullptr;
     }
 
+    // job 224: for a marked (exact verify) ubatch on DSV4, each row's own decode view: raw cache view and compressed views,
+    // as one-token decode of rows 0 .. r would have them, sent to the CPU backend with the compute (graph_compute)
+    j224_views.clear();
+    if (spec_verify && mctx && model.arch == LLM_ARCH_DEEPSEEK4 && ubatch.n_tokens >= 2) {
+        const auto * dctx = dynamic_cast<const llama_kv_cache_dsv4_context *>(mctx);
+        if (dctx) {
+            const auto & rows = dctx->get_raw()->get_row_n_kv();
+            const int32_t raw_b = (int32_t) dctx->get_raw()->get_n_kv();
+            const auto & pc = dctx->get_csa_plan(); const auto & ph = dctx->get_hca_plan();
+            const int32_t n = (int32_t) ubatch.n_tokens;
+            if ((int32_t) rows.size() != n) {
+                LLAMA_LOG_ERROR("%s: job 224: no per-row raw view for this verify ubatch (%zu rows for %d); exact verify cannot hold\n", __func__, rows.size(), n);
+                ret = GGML_STATUS_FAILED;
+                return nullptr;
+            }
+            auto comp_view = [](int64_t n_visible) { return (int32_t) std::max<int64_t>(GGML_PAD(n_visible, 256), 256); };
+            j224_views = { raw_b, (int32_t) pc.n_kv, (int32_t) ph.n_kv, n };
+            for (int32_t r = 0; r < n; r++) { j224_views.push_back(raw_b - rows[r]); }
+            for (int32_t r = 0; r < n; r++) { j224_views.push_back((int32_t) pc.n_kv - (r < (int32_t) pc.n_visible.size() ? comp_view(pc.n_visible[r]) : (int32_t) pc.n_kv)); }
+            for (int32_t r = 0; r < n; r++) { j224_views.push_back((int32_t) ph.n_kv - (r < (int32_t) ph.n_visible.size() ? comp_view(ph.n_visible[r]) : (int32_t) ph.n_kv)); }
+        }
+    }
+
     auto * res = gf_res_prev.get();
     auto * gf  = res->get_gf();
 
@@ -1394,6 +1440,169 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (status != GGML_STATUS_SUCCESS) {
+        LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+        ret = status;
+        return nullptr;
+    }
+
+    ret = GGML_STATUS_SUCCESS;
+
+    return res;
+}
+
+uint32_t llama_context::lm_group_size(llama_memory_context_i * mctx) const {
+    if (lm_n < 2 || model.arch != LLM_ARCH_DEEPSEEK4) {
+        return 0;
+    }
+    {
+        const llm_graph_type gt = ctx_type_to_graph_type(cparams.ctx_type);
+        if (gt != LLM_GRAPH_TYPE_DEFAULT && gt != LLM_GRAPH_TYPE_DECODER) {
+            return 0;
+        }
+    }
+    if (!sampling.samplers.empty() || cparams.embeddings || cparams.embeddings_nextn || cparams.pipeline_parallel ||
+            (loras && !loras->empty())) {
+        return 0;
+    }
+    for (const bool b : cparams.embeddings_layer_inp) {
+        if (b) {
+            return 0;
+        }
+    }
+    auto * dctx = dynamic_cast<llama_kv_cache_dsv4_context *>(mctx);
+    if (dctx == nullptr) {
+        return 0;
+    }
+    const uint32_t n = std::min(lm_n, dctx->lm_count_full(cparams.n_ubatch));
+    return n >= 2 ? n : 0;
+}
+
+llm_graph_result * llama_context::process_lm_group(uint32_t G, llm_graph_type gtype, llama_memory_context_i * mctx, bool output_all, ggml_status & ret) {
+    auto * dctx = static_cast<llama_kv_cache_dsv4_context *>(mctx);
+
+    // apply the G ubatches in order, exactly as stock's process_ubatch would, recording each one's SWA state
+    lm_ubs.clear();
+    lm_nout.clear();
+    dctx->lm_begin();
+    uint32_t n_out = 0;
+    for (uint32_t u = 0; u < G; ++u) {
+        if (u > 0) {
+            mctx->next();
+        }
+        if (!mctx->apply()) {
+            LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
+            ret = GGML_STATUS_FAILED;
+            return nullptr;
+        }
+        dctx->lm_record();
+        const llama_ubatch & ub = mctx->get_ubatch();
+        lm_ubs.push_back(ub);
+        uint32_t no = 0;
+        if (output_all) {
+            no = ub.n_tokens;
+        } else {
+            for (uint32_t i = 0; i < ub.n_tokens; ++i) {
+                no += ub.output[i] != 0;
+            }
+        }
+        lm_nout.push_back(no);
+        n_out += no;
+    }
+
+    // the concatenated ubatch (tokens and positions for the whole group; outputs are taken per ubatch)
+    {
+        const uint32_t T = lm_ubs[0].n_tokens;
+        const uint32_t n_pos = lm_ubs[0].n_pos;
+        const uint32_t NT = G*T;
+        auto data = std::make_shared<llama_ubatch::data_t>();
+        data->token.resize(NT);
+        data->pos.resize((size_t) NT*n_pos);
+        data->n_seq_id.resize(NT);
+        data->seq_id.resize(NT);
+        data->output.resize(NT);
+        if (lm_ubs[0].seq_id_unq) {
+            data->seq_id_unq.assign(lm_ubs[0].seq_id_unq, lm_ubs[0].seq_id_unq + lm_ubs[0].n_seqs_unq);
+        }
+        if (lm_ubs[0].seq_idx) {
+            data->seq_idx.assign(lm_ubs[0].seq_idx, lm_ubs[0].seq_idx + LLAMA_MAX_SEQ);
+        }
+        for (uint32_t u = 0; u < G; ++u) {
+            const llama_ubatch & ub = lm_ubs[u];
+            GGML_ASSERT(ub.n_tokens == T && ub.n_pos == n_pos && ub.token != nullptr);
+            for (uint32_t i = 0; i < T; ++i) {
+                data->token[u*T + i] = ub.token[i];
+                for (uint32_t p = 0; p < n_pos; ++p) {
+                    data->pos[(size_t) p*NT + u*T + i] = ub.pos[(size_t) p*T + i];
+                }
+                data->n_seq_id[u*T + i] = ub.n_seq_id[i];
+                data->seq_id[u*T + i] = ub.seq_id[i];
+                data->output[u*T + i] = ub.output[i];
+            }
+        }
+        lm_merged = {};
+        lm_merged.b_equal_seqs = lm_ubs[0].b_equal_seqs;
+        lm_merged.n_tokens     = NT;
+        lm_merged.n_seq_tokens = lm_ubs[0].b_equal_seqs ? NT/lm_ubs[0].n_seqs : lm_ubs[0].n_seq_tokens;
+        lm_merged.n_seqs       = lm_ubs[0].b_equal_seqs ? lm_ubs[0].n_seqs : NT;
+        lm_merged.n_seqs_unq   = lm_ubs[0].n_seqs_unq;
+        lm_merged.n_pos        = n_pos;
+        lm_merged.token        = data->token.data();
+        lm_merged.embd         = nullptr;
+        lm_merged.pos          = data->pos.data();
+        lm_merged.n_seq_id     = data->n_seq_id.data();
+        lm_merged.seq_id       = data->seq_id.data();
+        lm_merged.seq_id_unq   = data->seq_id_unq.empty() ? nullptr : data->seq_id_unq.data();
+        lm_merged.seq_idx      = data->seq_idx.empty()    ? nullptr : data->seq_idx.data();
+        lm_merged.output       = data->output.data();
+        lm_merged.data         = data;
+    }
+
+    n_outputs = n_out;
+
+    auto * res = gf_res_prev.get();
+    res->reset();
+
+    ggml_backend_sched_reset(sched.get());
+    ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
+
+    auto gparams = graph_params(res, lm_merged, mctx, gtype);
+    gparams.lm_ubatches  = &lm_ubs;
+    gparams.lm_n_outputs = &lm_nout;
+
+    ggml_cgraph * gf = model.build_graph(gparams);
+    if (!gf) {
+        LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
+        ret = GGML_STATUS_FAILED;
+        return nullptr;
+    }
+
+    if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+        LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+        ret = GGML_STATUS_ALLOC_FAILED;
+        return nullptr;
+    }
+
+    // each per-ubatch input selects its ubatch (and SWA cell state) before it is set; then the post-group state
+    res->set_inputs(&lm_merged);
+    dctx->lm_select(G - 1, true);
+
+    if (lm_stats) {
+        lm_st_groups++;
+        lm_st_group_ubatches += G;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            const ggml_tensor * t = ggml_graph_node(gf, i);
+            if (t->op == GGML_OP_MUL_MAT_ID) {
+                const uint64_t rows = (uint64_t) t->src[1]->ne[2];
+                lm_st_mmid_rows_min = lm_st_mmid_calls == 0 ? rows : std::min(lm_st_mmid_rows_min, rows);
+                lm_st_mmid_rows_max = std::max(lm_st_mmid_rows_max, rows);
+                lm_st_mmid_calls++;
+                lm_st_mmid_rows += rows;
+            }
+        }
+    }
+
+    const auto status = graph_compute(gf, true);
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -1658,6 +1867,14 @@ int llama_context::decode(const llama_batch & batch_inp) {
         return -1;
     }
 
+    // job 193: exact verify mode handles marked batches of 1 to LLAMA_SPEC_VERIFY_MAX_TOKENS tokens; wider ones are rejected
+    // explicitly rather than silently computed with batch arithmetic
+    if (spec_verify && batch_inp.n_tokens > LLAMA_SPEC_VERIFY_MAX_TOKENS) {
+        LLAMA_LOG_ERROR("%s: speculative verify batch of %d tokens is wider than exact mode supports (%d); rejected\n",
+                __func__, batch_inp.n_tokens, LLAMA_SPEC_VERIFY_MAX_TOKENS);
+        return -1;
+    }
+
     const auto & vocab   = model.vocab;
     const auto & hparams = model.hparams;
 
@@ -1806,6 +2023,62 @@ int llama_context::decode(const llama_batch & batch_inp) {
     int64_t n_tokens_prev  = 0;
 
     do {
+        // job 185: layer-major group of G >= 2 full ubatches (LLAMA_DSV4_LAYER_MAJOR, default off)
+        if (const uint32_t G = lm_group_size(mctx.get()); G >= 2) {
+            const llama_ubatch ubatch0 = mctx->get_ubatch();
+
+            ggml_status status;
+            const auto * res = process_lm_group(G, ctx_type_to_graph_type(cparams.ctx_type), mctx.get(), n_outputs_all == n_tokens_all, status);
+
+            if (!res) {
+                // remove all positions of the group from the memory module (as stock does for a failed ubatch)
+                llama_pos pos_min[LLAMA_MAX_SEQ];
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    pos_min[s] = std::numeric_limits<llama_pos>::max();
+                }
+                for (uint32_t i = 0; i < ubatch0.n_tokens; ++i) {
+                    const auto & seq_id = ubatch0.seq_id[i][0];
+                    pos_min[seq_id] = std::min(pos_min[seq_id], ubatch0.pos[i]);
+                }
+                for (int s = 0; s < LLAMA_MAX_SEQ; ++s) {
+                    if (pos_min[s] == std::numeric_limits<llama_pos>::max()) {
+                        continue;
+                    }
+                    LLAMA_LOG_WARN("%s: removing memory module entries for seq_id = %d, pos = [%d, +inf)\n", __func__, s, pos_min[s]);
+                    memory->seq_rm(s, pos_min[s], -1);
+                }
+                switch (status) {
+                    case GGML_STATUS_ABORTED:      return  2;
+                    case GGML_STATUS_ALLOC_FAILED: return -2;
+                    case GGML_STATUS_FAILED:       return -3;
+                    case GGML_STATUS_SUCCESS:      GGML_ABORT("should not happen");
+                }
+            }
+
+            // extract logits, one ubatch at a time into its place in the output buffer
+            int64_t n_out_group = 0;
+            for (uint32_t u = 0; u < G; ++u) {
+                const int64_t no = lm_nout[u];
+                ggml_tensor * t = u < res->t_logits_lm.size() ? res->t_logits_lm[u] : nullptr;
+                if (logits.data && t && no > 0 && needs_raw_logits(lm_ubs[u], sampling.samplers)) {
+                    ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t);
+                    GGML_ASSERT(backend_res != nullptr);
+                    GGML_ASSERT(n_outputs_prev + n_out_group + no <= n_outputs_all);
+                    GGML_ASSERT((n_outputs_prev + n_out_group + no)*n_vocab <= (int64_t) logits.size);
+                    ggml_backend_tensor_get_async(backend_res, t, logits.data + (n_outputs_prev + n_out_group)*n_vocab, 0, no*n_vocab*sizeof(float));
+                }
+                n_out_group += no;
+            }
+
+            n_outputs_prev += n_out_group;
+            n_tokens_prev  += (int64_t) G*lm_ubs[0].n_tokens;
+            continue;
+        }
+
+        if (lm_stats && lm_n >= 2) {
+            lm_st_stock_ubatches++;
+        }
+
         const auto & ubatch = mctx->get_ubatch();
 
         // count the outputs in this ubatch
@@ -2497,6 +2770,28 @@ ggml_status llama_context::graph_compute(
     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
 
+    // job 227 (LLAMA_J227_VERIFY_NTH=<n>, read at every compute, default unset): a marked speculative verify computes on n
+    // threads instead of n_threads_batch (or n_threads at one row). Hypothesis: part of the fixed cost of a multi-row verify
+    // is the switch from decode's 48 threads to the batch pool's 96 (more threads per synchronisation). Exact: every verify
+    // kernel computes each output with one thread's fixed operation sequence whatever the worker count, and exact attention
+    // keeps decode's chunk count (decode_kv_chunks = n_threads below), which need not equal the worker count. Only for
+    // computes of 2 or more rows: a one-row compute takes decode's own split-KV attention, whose chunks follow the worker
+    // count. Ablate: unset.
+    if (spec_verify && batched) {
+        const char * e = getenv("LLAMA_J227_VERIFY_NTH");
+        const int v = e ? atoi(e) : 0;
+        if (v > 0) {
+            const int cap = std::max<int>(cparams.n_threads, cparams.n_threads_batch);
+            if (v > cap) {
+                LLAMA_LOG_ERROR("%s: job 227: LLAMA_J227_VERIFY_NTH=%d exceeds the thread pools (%d)\n", __func__, v, cap);
+                return GGML_STATUS_FAILED;
+            }
+            n_threads = v;
+            tp = v > (int) cparams.n_threads ? threadpool_batch : threadpool;
+            if (tp == nullptr) { tp = threadpool_batch ? threadpool_batch : threadpool; }
+        }
+    }
+
     if (backend_cpu != nullptr) {
         auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
         auto * set_threadpool_fn = (decltype(ggml_backend_cpu_set_threadpool) *) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_threadpool");
@@ -2508,6 +2803,30 @@ ggml_status llama_context::graph_compute(
     // set the number of threads for all the backends
     for (const auto & set_n_threads_fn : set_n_threads_fns) {
         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+    }
+
+    // job 195: the CPU backend's plan for this compute, set on every compute (marked or not), on this context's own CPU
+    // backend: {spec_verify, decode_kv_chunks}, with decode's KV chunk count = the decode thread count (cparams.n_threads,
+    // the reference configuration exact mode reproduces). A marked batch without a CPU backend that takes the plan fails.
+    {
+        typedef void (*set_spec_fn)(ggml_backend_t, bool, int);
+        set_spec_fn set_spec = nullptr;
+        if (backend_cpu != nullptr) {
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+            set_spec = (set_spec_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_set_spec_verify");
+        }
+        if (set_spec) {
+            set_spec(backend_cpu, spec_verify, spec_verify ? (int) cparams.n_threads : 0);
+            // job 224: the per-row decode views of a verify compute (empty otherwise)
+            typedef void (*set_views_fn)(const int32_t *, int);
+            auto * reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend_cpu));
+            set_views_fn set_views = (set_views_fn) ggml_backend_reg_get_proc_address(reg, "ggml_backend_cpu_j224_set_views");
+            if (set_views) { set_views(spec_verify ? j224_views.data() : nullptr, spec_verify ? (int) j224_views.size() : 0); }
+            else if (spec_verify && !j224_views.empty()) { LLAMA_LOG_ERROR("%s: job 224: the CPU backend takes no verify views\n", __func__); return GGML_STATUS_FAILED; }
+        } else if (spec_verify) {
+            LLAMA_LOG_ERROR("%s: speculative verify batch marked but the CPU backend takes no verify plan\n", __func__);
+            return GGML_STATUS_FAILED;
+        }
     }
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
@@ -3659,6 +3978,7 @@ llama_context_params llama_context_default_params() {
     return result;
 }
 
+
 llama_context * llama_init_from_model(
                  llama_model * model,
         llama_context_params   params) {
@@ -3795,6 +4115,15 @@ uint32_t llama_n_ubatch(const llama_context * ctx) {
 
 uint32_t llama_n_seq_max(const llama_context * ctx) {
     return ctx->n_seq_max();
+}
+
+void llama_set_spec_verify(llama_context * ctx, bool on) {
+    ctx->spec_verify = on;
+}
+
+int32_t llama_spec_verify_max_tokens(const llama_context * ctx) {
+    (void) ctx;
+    return LLAMA_SPEC_VERIFY_MAX_TOKENS;
 }
 
 uint32_t llama_n_rs_seq(const llama_context * ctx) {
@@ -4037,6 +4366,22 @@ bool llama_memory_seq_rm(
     }
 
     return mem->seq_rm(seq_id, p0, p1);
+}
+
+bool llama_memory_seq_rm_spec(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+             llama_pos p0,
+             llama_pos p1) {
+    if (!mem) {
+        return true;
+    }
+
+    mem->set_spec_rollback(true);
+    const bool res = mem->seq_rm(seq_id, p0, p1);
+    mem->set_spec_rollback(false);
+
+    return res;
 }
 
 void llama_memory_seq_cp(

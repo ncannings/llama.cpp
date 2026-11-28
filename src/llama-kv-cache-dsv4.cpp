@@ -1845,8 +1845,21 @@ bool llama_kv_cache_dsv4_raw_context::apply() {
         res = res & ctx_swa_mem->apply();
     }
     if (!ubatches_write.empty()) {
+        // job 224: the used-cell bound before this ubatch, then each row's bound and view as if rows 0 .. r were decoded alone
+        const auto & sw = sinfos_write[i_next];
+        const bool one_stream = sw.n_stream() == 1 && sinfos_read[i_next].n_stream() == 1;
+        const uint32_t u_before = one_stream ? kv_swa->get_used_max_p1(sinfos_read[i_next]) : 0;
         kv_swa->apply_ubatch(sinfos_write[i_next], ubatches_write[i_next]);
         n_kv = kv_swa->get_n_kv(sinfos_read[i_next]);
+        row_n_kv.clear();
+        if (one_stream && ubatches_write[i_next].n_tokens == ubatches[i_next].n_tokens) {
+            uint32_t u = u_before;
+            for (size_t j = 0; j < sw.idxs[0].size(); ++j) {
+                u = std::max(u, (uint32_t) sw.idxs[0][j] + 1);
+                row_n_kv.push_back((int32_t) kv_swa->n_kv_for_used(u));
+            }
+            if (row_n_kv.empty() || (uint32_t) row_n_kv.back() != n_kv) { row_n_kv.clear(); }
+        }
     }
 
     return res;
@@ -2250,4 +2263,63 @@ const llama_kv_cache_dsv4_context::comp_plan & llama_kv_cache_dsv4_context::get_
             lid_state->get_state_size(), get_lid()->get_n_kv(), lid_state->get_n_stream(), lid_state->get_n_rs_seq());
 
     return reserve_plan_lid;
+}
+
+//
+// Job 185 (LLAMA_DSV4_LAYER_MAJOR, default off): layer-major prefill support. See the header.
+//
+
+uint32_t llama_kv_cache_dsv4_context::lm_count_full(uint32_t n_ubatch) const {
+    uint32_t n = 0;
+    for (size_t i = i_next; i < ubatches.size(); ++i) {
+        const llama_ubatch & ub = ubatches[i];
+        if (ub.n_tokens != n_ubatch || ub.token == nullptr || ub.embd != nullptr) {
+            break;
+        }
+        if (!plans_csa.empty() && plans_csa[i].n_stream != 1) {
+            break;
+        }
+        if (dsv4_ubatch_has_coupled(ub)) {
+            break;
+        }
+        ++n;
+    }
+    return n;
+}
+
+void llama_kv_cache_dsv4_context::lm_begin() {
+    lm_i0 = i_next;
+    lm_n_kv.clear();
+    lm_cells.clear();
+    lm_loaded = -1;
+}
+
+void llama_kv_cache_dsv4_context::lm_record() {
+    GGML_ASSERT(i_next == lm_i0 + lm_n_kv.size());
+    lm_n_kv.push_back(ctx_raw->get_n_kv());
+    lm_cells.push_back(ctx_raw->lm_kv_swa()->lm_cells_save());
+    lm_loaded = (int) lm_cells.size() - 1;
+}
+
+void llama_kv_cache_dsv4_context::lm_select(size_t u, bool cells) const {
+    GGML_ASSERT(u < lm_n_kv.size());
+    auto * self = const_cast<llama_kv_cache_dsv4_context *>(this);
+    const size_t i = lm_i0 + u;
+    self->i_next = i;
+    ctx_raw->lm_seek(i, lm_n_kv[u]);
+    ctx_csa->lm_seek(i);
+    ctx_hca->lm_seek(i);
+    ctx_lid->lm_seek(i);
+    if (cells && lm_loaded != (int) u) {
+        ctx_raw->lm_kv_swa()->lm_cells_load(lm_cells[u]);
+        lm_loaded = (int) u;
+    }
+}
+
+// job 193b
+void llama_kv_cache_dsv4::set_spec_rollback(bool on) {
+    kv_raw->set_spec_rollback(on);
+    kv_csa->set_spec_rollback(on);
+    kv_hca->set_spec_rollback(on);
+    kv_lid->set_spec_rollback(on);
 }

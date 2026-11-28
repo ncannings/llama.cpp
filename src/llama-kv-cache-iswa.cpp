@@ -361,3 +361,11 @@ const llama_kv_cache_context * llama_kv_cache_iswa_context::get_swa()  const {
 
     return static_cast<const llama_kv_cache_context *>(ctx_swa.get());
 }
+
+// job 193b
+void llama_kv_cache_iswa::set_spec_rollback(bool on) {
+    kv_base->set_spec_rollback(on);
+    if (kv_swa) {
+        kv_swa->set_spec_rollback(on);
+    }
+}

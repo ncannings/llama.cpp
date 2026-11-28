@@ -643,6 +643,28 @@ public:
     const llama_kv_cache_dsv4_context * mctx;
 };
 
+// Job 185 (LLAMA_DSV4_LAYER_MAJOR, default off): one ubatch's inputs inside a layer-major group graph. set_input points
+// the DSV4 memory context at that ubatch (lm_select, with its SWA cell metadata) and sets the wrapped input from that
+// ubatch, so each attention sub-block's masks, indices and plans are the ones stock computes for it.
+class llm_graph_input_lm_ubatch : public llm_graph_input_i {
+public:
+    llm_graph_input_lm_ubatch(
+            std::unique_ptr<llm_graph_input_i> inner,
+            const llama_ubatch & ub,
+            size_t u,
+            const llama_kv_cache_dsv4_context * mctx) : inner(std::move(inner)), ub(ub), u(u), mctx(mctx) {}
+    ~llm_graph_input_lm_ubatch() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override { GGML_UNUSED(params); return false; }
+
+    std::unique_ptr<llm_graph_input_i> inner;
+    const llama_ubatch ub;
+    const size_t u;
+    const llama_kv_cache_dsv4_context * mctx;
+};
+
 class llm_graph_input_attn_cross : public llm_graph_input_i {
 public:
     llm_graph_input_attn_cross(const llama_cross * cross) : cross(cross) {}
@@ -810,9 +832,19 @@ struct llm_graph_params {
 
     llm_graph_result * res;
 
+    // Job 185 (LLAMA_DSV4_LAYER_MAJOR, default off): set only for a layer-major group graph; ubatch is then the
+    // concatenation of these G ubatches. Owned by the llama_context, alive while the graph is built and its inputs set.
+    const std::vector<llama_ubatch> * lm_ubatches  = nullptr;
+    const std::vector<uint32_t>     * lm_n_outputs = nullptr;
+
     // return true if the "other" params would result in a graph with the same topology as with the current params
     //   having the same topology allows us to reuse the graph in some cases
     bool allow_reuse(const llm_graph_params & other) const {
+        // job 185: a layer-major group graph is never reused, nor reused as a stock graph
+        if (lm_ubatches != nullptr || other.lm_ubatches != nullptr) {
+            return false;
+        }
+
         // first check the ubatch
         bool can_reuse_ubatch =
             ubatch.equal_seqs() == other.ubatch.equal_seqs() &&
@@ -938,6 +970,9 @@ public:
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
 
     std::vector<ggml_tensor *> t_layer_inp;
+
+    // job 185: per-ubatch logits of a layer-major group graph (nullptr for a ubatch with no outputs)
+    std::vector<ggml_tensor *> t_logits_lm;
 
     std::vector<ggml_tensor *> t_sampled;
     std::vector<ggml_tensor *> t_sampled_probs;
@@ -1261,6 +1296,11 @@ struct llm_graph_context {
     llm_graph_input_attn_kv_iswa * build_attn_inp_kv_iswa() const;
 
     llm_graph_input_dsv4 * build_inp_dsv4() const;
+
+    // job 185: build_inp_dsv4 and build_inp_out_ids for ubatch u of a layer-major group (the memory context must be
+    // selected to u by the caller), wrapped so that set_input uses ubatch u
+    llm_graph_input_dsv4 * build_inp_dsv4_lm(const llama_ubatch & ub, size_t u) const;
+    ggml_tensor * build_inp_out_ids_lm(const llama_ubatch & ub, size_t u, uint32_t n_outputs_u) const;
 
     // note: if k_cur or v_cur are not provided, they will not be stored in the memory
     ggml_tensor * build_attn(

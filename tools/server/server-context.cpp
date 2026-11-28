@@ -18,6 +18,7 @@
 #include "mtmd-helper.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cinttypes>
 #include <exception>
@@ -256,6 +257,7 @@ struct server_slot {
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
+    bool j193b_exact    = false;   // job 193b: this slot's last verify batch ran in exact mode (marked)
     std::mt19937 spec_synth_rng;
 
     // TODO: move members that belong to the task (such as `generated_text`, `has_new_line`) to task_results_state
@@ -3678,12 +3680,49 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        // job 192: a batch that carries a slot's draft is a speculative verify batch
+        // job 195: it is marked only when it is homogeneous: exactly one slot has a draft, this view is exactly that slot's
+        //   verify tokens (spec_i_batch = off .. off + n - 1) and every token is in one sequence; and (job 193) at most
+        //   llama_spec_verify_max_tokens wide. Otherwise exact mode is declined for the cycle with a warning.
+        bool j192_verify = false;
+        int  n_spec_slots = 0;
+        const server_slot * spec_slot = nullptr;
+        for (auto & s : slots) { if (!s.spec_i_batch.empty()) { n_spec_slots++; spec_slot = &s; } }
+        if (n_spec_slots > 0 && llama_spec_verify_max_tokens(ctx_tgt) > 0) {   // 0 when exact verify is off (GGML_CPU_FA_VERIFY unset)
+            const char * why = nullptr;
+            if (n_spec_slots != 1) {
+                why = "drafts of more than one slot in the batch";
+            } else if ((int) spec_slot->spec_i_batch.size() != batch_view.n_tokens || spec_slot->spec_i_batch.front() != off ||
+                       spec_slot->spec_i_batch.back() != off + batch_view.n_tokens - 1) {
+                why = "the batch holds tokens other than the slot's verify tokens";
+            } else if (batch_view.n_tokens > llama_spec_verify_max_tokens(ctx_tgt)) {
+                why = "wider than exact mode's maximum (lower --spec-draft-n-max)";
+            } else {
+                for (int i = 0; i < batch_view.n_tokens && !why; ++i) {
+                    if (batch_view.n_seq_id[i] != 1 || batch_view.seq_id[i][0] != batch_view.seq_id[0][0]) {
+                        why = "tokens of more than one sequence";
+                    }
+                }
+            }
+            if (why) {
+                static std::atomic<long> n_declined{0};
+                if (n_declined++ < 8) {
+                    SRV_WRN("exact verify declined: batch of %d tokens: %s\n", batch_view.n_tokens, why);
+                }
+            } else {
+                j192_verify = true;
+            }
+        }
         queue_tasks.yield_to_queue([&]() {
+            llama_set_spec_verify(ctx_tgt, j192_verify);
             ret = llama_decode(ctx_tgt, batch_view);
+            llama_set_spec_verify(ctx_tgt, false);
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
         });
+        // job 193b: the slots whose drafts were in this batch roll back in exact mode if (and only if) it was marked
+        for (auto & s : slots) { if (!s.spec_i_batch.empty()) { s.j193b_exact = j192_verify && ret == 0; } }
 
         if (ret != 0) {
             {
@@ -3995,7 +4034,22 @@ private:
             slot.sampled = ids.back(); // last accepted token
             SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
 
-            slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            // job 193b: after a marked (exact-mode) verify batch the target rolls back with llama_memory_seq_rm_spec, so
+            // its next token lands where one-token decode would put it; the draft model and every other removal: stock
+            if (slot.j193b_exact) {
+                const llama_pos p_rm = slot.prompt.tokens.pos_next();
+                if (!llama_memory_seq_rm_spec(llama_get_memory(slot.ctx_tgt), slot.id, p_rm, -1)) {
+                    GGML_ABORT("exact-mode speculative rollback failed (seq %d, pos %d)", slot.id, p_rm);
+                }
+                if (slot.ctx_dft) {
+                    if (!llama_memory_seq_rm(llama_get_memory(slot.ctx_dft), slot.id, p_rm, -1)) {
+                        GGML_ABORT("draft rollback failed (seq %d, pos %d)", slot.id, p_rm);
+                    }
+                }
+                slot.j193b_exact = false;
+            } else {
+                slot.mem.seq_rm(slot.id, slot.prompt.tokens.pos_next(), -1);
+            }
 
             for (size_t i = 0; i < ids.size(); ++i) {
                 completion_token_output result;
