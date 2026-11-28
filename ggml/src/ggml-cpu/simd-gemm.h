@@ -56,8 +56,11 @@ static inline void simd_gemm_ukernel(
     }
 }
 
-// C[M x N] += A[M x K] * B[K x N]
-static void simd_gemm(
+// C[M x N] += A[M x K] * B[K x N], with an RM x RN register block (in units of GGML_F32_EPR).
+// Every element of C is the same sequence of fused multiply-adds, k = 0 .. K-1 into one accumulator,
+// whatever the block, so the block changes the throughput and never the bits (job 129/130).
+template <int GEMM_RM, int GEMM_RN>
+static void simd_gemm_t(
     float       * GGML_RESTRICT C,
     const float * GGML_RESTRICT A,
     const float * GGML_RESTRICT B,
@@ -109,6 +112,60 @@ static void simd_gemm(
         C += N;
     }
 }
+
+#if defined(__ARM_NEON) && defined(__aarch64__)
+// Job 131: 4 x 16 block, A read four k-values at a time as one vector and applied with FMLA by
+// element (a fused multiply-add with that lane: the same operation as with the value broadcast).
+// Each C element is still acc = fma(acc, B[k][j], A[i][k]) for k = 0 .. K-1 in order.
+static void simd_gemm_4x16_lane(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int M, int K, int N)
+{
+    if (M % 4 != 0 || N % 16 != 0) { simd_gemm_t<4, 4>(C, A, B, M, K, N); return; }
+    for (int i = 0; i < M; i += 4) {
+        for (int j = 0; j < N; j += 16) {
+            float32x4_t c[4][4];
+            for (int r = 0; r < 4; r++) for (int q = 0; q < 4; q++) c[r][q] = vld1q_f32(C + (i + r) * N + j + 4 * q);
+            int k = 0;
+            for (; k + 4 <= K; k += 4) {
+                float32x4_t a[4];
+                for (int r = 0; r < 4; r++) a[r] = vld1q_f32(A + (i + r) * K + k);
+#define GGML_L4(L) { const float * bp = B + (k + L) * N + j; \
+                const float32x4_t b0 = vld1q_f32(bp), b1 = vld1q_f32(bp + 4), b2 = vld1q_f32(bp + 8), b3 = vld1q_f32(bp + 12); \
+                for (int r = 0; r < 4; r++) { c[r][0] = vfmaq_laneq_f32(c[r][0], b0, a[r], L); c[r][1] = vfmaq_laneq_f32(c[r][1], b1, a[r], L); \
+                                              c[r][2] = vfmaq_laneq_f32(c[r][2], b2, a[r], L); c[r][3] = vfmaq_laneq_f32(c[r][3], b3, a[r], L); } }
+                GGML_L4(0) GGML_L4(1) GGML_L4(2) GGML_L4(3)
+#undef GGML_L4
+            }
+            for (; k < K; k++) {
+                const float * bp = B + k * N + j;
+                const float32x4_t b0 = vld1q_f32(bp), b1 = vld1q_f32(bp + 4), b2 = vld1q_f32(bp + 8), b3 = vld1q_f32(bp + 12);
+                for (int r = 0; r < 4; r++) {
+                    const float32x4_t p = vdupq_n_f32(A[(i + r) * K + k]);
+                    c[r][0] = vfmaq_f32(c[r][0], b0, p); c[r][1] = vfmaq_f32(c[r][1], b1, p);
+                    c[r][2] = vfmaq_f32(c[r][2], b2, p); c[r][3] = vfmaq_f32(c[r][3], b3, p);
+                }
+            }
+            for (int r = 0; r < 4; r++) for (int q = 0; q < 4; q++) vst1q_f32(C + (i + r) * N + j + 4 * q, c[r][q]);
+        }
+    }
+}
+#define GGML_SIMD_GEMM_LANE 1
+#endif
+
+// the upstream block (note: its "__ARM_NEON__" test is false on aarch64 GCC, which defines
+// __ARM_NEON, so on this build it is the 2 x 2 fallback)
+static void simd_gemm(
+    float       * GGML_RESTRICT C,
+    const float * GGML_RESTRICT A,
+    const float * GGML_RESTRICT B,
+    int M, int K, int N)
+{
+    simd_gemm_t<GEMM_RM, GEMM_RN>(C, A, B, M, K, N);
+}
+#define GGML_SIMD_GEMM_T 1
 #elif defined(GGML_SIMD) && defined(__riscv_v_intrinsic)
 // RM accumulators + 1 B vector = RM + 1 <= 8  =>  RM <= 7
 // Microkernel: C[RM x vl] += A[RM x K] * B[K x N]

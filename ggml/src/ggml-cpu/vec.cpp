@@ -136,6 +136,71 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
     *s = sumf;
 }
 
+void ggml_vec_dot_f32_nc(int n, int nc, float * GGML_RESTRICT s, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y) {
+    int c = 0;
+
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v_intrinsic)
+    // Blocked form of ggml_vec_dot_f32 over GGML_VEC_DOT_F32_NC consecutive src0 rows.
+    //
+    // Identity: every output element keeps the accumulation order of ggml_vec_dot_f32
+    // exactly. Same GGML_F32_ARR accumulators, same GGML_F32_STEP blocks visited in the same
+    // order, same GGML_F32_VEC_FMA with the same operands, same GGML_F32_VEC_REDUCE tree and
+    // the same scalar leftover loop. Only the loop nest around them changes: the activation
+    // block ay[] is loaded once and reused by all NC columns, so the column count divides the
+    // activation loads and gives the core NC independent FMA chains instead of one.
+    const int np = (n & ~(GGML_F32_STEP - 1));
+
+    for (; c + GGML_VEC_DOT_F32_NC <= nc; c += GGML_VEC_DOT_F32_NC) {
+        const float * xu[GGML_VEC_DOT_F32_NC];
+
+        GGML_F32_VEC sum[GGML_VEC_DOT_F32_NC][GGML_F32_ARR];
+
+        for (int u = 0; u < GGML_VEC_DOT_F32_NC; ++u) {
+            xu[u] = (const float *) ((const char *) x + (size_t) (c + u)*bx);
+            for (int j = 0; j < GGML_F32_ARR; ++j) {
+                sum[u][j] = GGML_F32_VEC_ZERO;
+            }
+        }
+
+        GGML_F32_VEC ax;
+        GGML_F32_VEC ay[GGML_F32_ARR];
+
+        for (int i = 0; i < np; i += GGML_F32_STEP) {
+            for (int j = 0; j < GGML_F32_ARR; ++j) {
+                ay[j] = GGML_F32_VEC_LOAD(y + i + j*GGML_F32_EPR);
+            }
+
+            for (int u = 0; u < GGML_VEC_DOT_F32_NC; ++u) {
+                for (int j = 0; j < GGML_F32_ARR; ++j) {
+                    ax = GGML_F32_VEC_LOAD(xu[u] + i + j*GGML_F32_EPR);
+
+                    sum[u][j] = GGML_F32_VEC_FMA(sum[u][j], ax, ay[j]);
+                }
+            }
+        }
+
+        for (int u = 0; u < GGML_VEC_DOT_F32_NC; ++u) {
+            float sumf = 0.0f;
+
+            // reduce sum0..sum3 to sum0
+            GGML_F32_VEC_REDUCE(sumf, sum[u]);
+
+            // leftovers
+            for (int i = np; i < n; ++i) {
+                sumf += xu[u][i]*y[i];
+            }
+
+            s[c + u] = sumf;
+        }
+    }
+#endif
+
+    // columns the block does not cover, and every non-SIMD build, go one at a time
+    for (; c < nc; ++c) {
+        ggml_vec_dot_f32(n, &s[c], 0, (const float *) ((const char *) x + (size_t) c*bx), 0, y, 0, 1);
+    }
+}
+
 void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
     assert(nrc == 1);
     GGML_UNUSED(nrc);
@@ -261,6 +326,61 @@ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * 
     *s = sumf;
 }
 
+
+// job 145 (B): ggml_vec_dot_bf16 over nc consecutive src0 rows (stride bx bytes) against one y.
+//
+// Identity: on the targets where ggml_vec_dot_bf16 has no SIMD branch (aarch64 among them) it is
+//     sumf = 0 (double); for i in 0..n-1: sumf += (double)(bf16(x[i]) * bf16(y[i])) [float product]
+//     *s = (float) sumf
+// Here each row keeps exactly that sequence: the same float products (bf16 -> f32 is a 16-bit
+// shift; one IEEE float multiply), each widened to double, added to that row's own double
+// accumulator in element order, rounded to float once at the end. Two rows share a float64x2 (one
+// lane each), so 8 rows give 4 independent add chains instead of one. Leftover rows and the n % 4
+// tail use the scalar sequence. On every other target the function calls ggml_vec_dot_bf16 per row.
+void ggml_vec_dot_bf16_nc(int n, int nc, float * GGML_RESTRICT s, const ggml_bf16_t * GGML_RESTRICT x, size_t bx, const ggml_bf16_t * GGML_RESTRICT y) {
+    int c = 0;
+#if defined(__ARM_NEON) && defined(__aarch64__) && !defined(__AVX512BF16__) && !defined(__AVX512F__) && !defined(__AVX2__) && !defined(__AVX__) \
+    && !(defined(__riscv_v_intrinsic) && defined(__riscv_zvfbfwma)) && !defined(__POWER9_VECTOR__) && !defined(__VXE__) && !defined(__VXE2__)
+    const int n4 = n & ~3;
+    for (; c + 8 <= nc; c += 8) {
+        const uint16_t * xr[8];
+        for (int u = 0; u < 8; ++u) { xr[u] = (const uint16_t *) ((const char *) x + (size_t) (c + u)*bx); }
+        float64x2_t acc[4];
+        for (int p = 0; p < 4; ++p) { acc[p] = vdupq_n_f64(0.0); }
+        int i = 0;
+        for (; i < n4; i += 4) {
+            const float32x4_t yv = vreinterpretq_f32_u32(vshll_n_u16(vld1_u16((const uint16_t *) y + i), 16));
+            for (int p = 0; p < 4; ++p) {
+                const float32x4_t p0 = vmulq_f32(vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(xr[2*p]     + i), 16)), yv);
+                const float32x4_t p1 = vmulq_f32(vreinterpretq_f32_u32(vshll_n_u16(vld1_u16(xr[2*p + 1] + i), 16)), yv);
+                const float32x4_t lo = vzip1q_f32(p0, p1);   // {p0[0], p1[0], p0[1], p1[1]}
+                const float32x4_t hi = vzip2q_f32(p0, p1);   // {p0[2], p1[2], p0[3], p1[3]}
+                acc[p] = vaddq_f64(acc[p], vcvt_f64_f32(vget_low_f32(lo)));   // element i
+                acc[p] = vaddq_f64(acc[p], vcvt_high_f64_f32(lo));            // element i+1
+                acc[p] = vaddq_f64(acc[p], vcvt_f64_f32(vget_low_f32(hi)));   // element i+2
+                acc[p] = vaddq_f64(acc[p], vcvt_high_f64_f32(hi));            // element i+3
+            }
+        }
+        double sd[8];
+        for (int p = 0; p < 4; ++p) { sd[2*p] = vgetq_lane_f64(acc[p], 0); sd[2*p + 1] = vgetq_lane_f64(acc[p], 1); }
+        for (; i < n; ++i) {
+            const float yf = GGML_BF16_TO_FP32(y[i]);
+            for (int u = 0; u < 8; ++u) {
+                ggml_bf16_t xb; xb.bits = xr[u][i];
+                sd[u] += (ggml_float) (GGML_BF16_TO_FP32(xb) * yf);
+            }
+        }
+        for (int u = 0; u < 8; ++u) { s[c + u] = (float) sd[u]; }
+#ifdef GGML_BANK145_BF16NC_FAULT
+        // deliberately broken build only: the first row of every block of 8 loses its last product
+        { ggml_bf16_t xb; xb.bits = xr[0][n - 1]; s[c] = (float) (sd[0] - (ggml_float) (GGML_BF16_TO_FP32(xb) * GGML_BF16_TO_FP32(y[n - 1]))); }
+#endif
+    }
+#endif
+    for (; c < nc; ++c) {
+        ggml_vec_dot_bf16(n, s + c, 0, (ggml_bf16_t *) ((const char *) x + (size_t) c*bx), 0, (ggml_bf16_t *) y, 0, 1);
+    }
+}
 void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * GGML_RESTRICT x, size_t bx, ggml_fp16_t * GGML_RESTRICT y, size_t by, int nrc) {
     assert(nrc == 1);
     GGML_UNUSED(nrc);
